@@ -38,6 +38,7 @@ import { SessionModelTransport } from "./model-transport.js"
 import { SessionRunnerModel } from "./runner/model.js"
 import { SessionSchema } from "./schema.js"
 import { SessionSystemPrompt } from "./system-prompt.js"
+import { WeakModel } from "./weak-model.js"
 import { toLLMMessages } from "./runner/to-llm-message.js"
 import type { SessionMessage } from "./message.js"
 
@@ -106,13 +107,15 @@ export const baseTranscript = (input: {
   readonly messages: ReadonlyArray<SessionMessage.Info>
 }) => {
   const providerMetadataKey = input.model.model.route.providerMetadataKey ?? input.model.model.provider
+  const strict = WeakModel.guidance({ id: input.model.model.id, name: input.model.model.id, limit: input.model.limit })
   return {
     providerMetadataKey,
     system: [
       SystemPart.make(
-        input.agent.system
-          ? input.agent.system
-          : SessionSystemPrompt.make(input.tools.definitions.map((tool) => tool.name)),
+        [
+          input.agent.system ? input.agent.system : SessionSystemPrompt.make(input.tools.definitions.map((tool) => tool.name)),
+          ...(strict ? [strict] : []),
+        ].join("\n\n"),
       ),
       {
         ...SystemPart.make(Instructions.join(input.initial)),
