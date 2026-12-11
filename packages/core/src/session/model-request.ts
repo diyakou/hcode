@@ -60,6 +60,16 @@ const WINDOW_HEADROOM = 0.01
 // Never ask for less; only reachable with automatic compaction off, since it keeps the window from filling this far.
 const OUTPUT_TOKEN_MIN = 1_024
 
+const EXECUTION_GUIDANCE = [
+  "# Execution discipline",
+  "- Ground every claim in tool output. Never guess file contents, paths, APIs, or command results; verify with a tool call.",
+  "- Work through the task step by step and finish it completely before responding. Do not deliver partial work.",
+  "- After edits, verify the result: read back the changed region or run the relevant test or build.",
+  "- Do the requested task itself. Never substitute a different or simpler task, and never offer alternatives instead of executing.",
+  "- If one approach fails, try the next approach with tools. Do not report failure while an untried approach exists.",
+  "- Never end a turn with a question the task already answers. If genuinely blocked, state exactly what is missing and what you tried.",
+].join("\n")
+
 /** Tool errors, plus the user declining a permission or dismissing a question. */
 export type ExecuteError = Tool.Error | Permission.DeclinedError | QuestionTool.CancelledError
 
@@ -126,6 +136,9 @@ export const baseTranscript = (input: {
         ...SystemPart.make(Instructions.join(input.initial)),
         metadata: { experimental: { instructions: input.initial } },
       },
+      // Overrides (OptimizePlugin) replace the first part wholesale for some models, so the
+      // shared execution rules must ride in their own appended part to reach every model.
+      ...(input.agent.system ? [] : [SystemPart.make(EXECUTION_GUIDANCE)]),
     ].filter((part) => part.text.length > 0),
     messages: toLLMMessages(input.messages, input.model.ref, providerMetadataKey),
   }

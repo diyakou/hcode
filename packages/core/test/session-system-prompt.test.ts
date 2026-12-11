@@ -10,8 +10,7 @@ test("renders the default system prompt instructions", () => {
 
 test("renders execution discipline and delegation ownership rules", () => {
   const prompt = SessionSystemPrompt.make(["subagent"])
-  expect(prompt).toContain("# Execution discipline")
-  expect(prompt).toContain("Ground every claim in tool output")
+  expect(prompt).not.toContain("# Execution discipline")
   expect(prompt).toContain("exclusive file or topic ownership")
   expect(prompt).toContain("fresh context")
 })
@@ -19,5 +18,4 @@ test("renders execution discipline and delegation ownership rules", () => {
 test("omits delegation rules when the subagent tool is absent", () => {
   const prompt = SessionSystemPrompt.make(["read"])
   expect(prompt).not.toContain("exclusive file or topic ownership")
-  expect(prompt).toContain("# Execution discipline")
 })
