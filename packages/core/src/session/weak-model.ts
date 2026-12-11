@@ -19,7 +19,7 @@ export interface Signals {
 
 // Name fragments that indicate a small/fast model tier.
 const WEAK_NAME =
-  /(^|[-_])(haiku|mini|nano|lite|small|tiny|7b|8b|6b|4b|3b|1b|flash-lite)([-_.]|$)/i
+  /(^|[-_])(haiku|mini|nano|lite|small|tiny|7b|8b|6b|4b|3b|1b|flash(?:[-_](?:lite))?)([-_.]|$)/i
 
 // Context below this threshold correlates with smaller models.
 const MIN_STRONG_CONTEXT = 100_000

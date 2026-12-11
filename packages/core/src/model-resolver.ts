@@ -118,6 +118,8 @@ export type Error =
   | Integration.AuthorizationError
 
 export interface Resolved {
+  /** Catalog identity of the selected model; display name carries tier signals the API id may not. */
+  readonly name: string
   /** Route-level model for provider requests; its id is the provider API model id, which may differ from the catalog id. */
   readonly model: LanguageModel
   /** Selected catalog identity. Durable records and displays must use this, never the API model id. */
@@ -476,6 +478,7 @@ export const layer = Layer.effect(
           : model
       return {
         model: runtime,
+        name: selected.name,
         ref: Ref.make({
           id: selected.id,
           providerID: selected.providerID,

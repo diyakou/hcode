@@ -50,6 +50,7 @@ export const resolved = (
   model: LanguageModel,
   options: {
     readonly capabilities: Model.Capabilities
+    readonly name?: string
     readonly variant?: Model.VariantID
     readonly cost: Model.Info["cost"]
     readonly limit: Model.Info["limit"]
@@ -58,6 +59,7 @@ export const resolved = (
   },
 ): Resolved => ({
   model,
+  name: options.name ?? model.id,
   ref: Model.Ref.make({
     id: Model.ID.make(model.id),
     providerID: Provider.ID.make(model.provider),

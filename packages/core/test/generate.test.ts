@@ -213,6 +213,7 @@ resolverIt.effect("resolves dynamic models with their catalog metadata", () =>
 
     expect(result).toEqual({
       model: runtime,
+      name: selected.name,
       ref: Ref.make({ providerID: selected.providerID, id: selected.id }),
       capabilities: selected.capabilities,
       cost: selected.cost,

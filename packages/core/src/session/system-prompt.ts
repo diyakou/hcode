@@ -27,6 +27,9 @@ export function render(prompt: string, tools: string[]) {
   if (tools.includes("subagent")) {
     instructions.push(
       "- Proactively use the subagent tool to launch specialized subagents (such as `explore` for file searching and codebase exploration, or `general` for multi-step independent tasks) whenever tasks require exploring the codebase or dividing work into parallel workers. You do not need explicit user permission to spawn subagents.",
+      "- For parallel work, define separate tasks with exclusive file or topic ownership. Do not assign the same files, edits, or research question to multiple agents, and do not work on a subagent-owned scope until it finishes.",
+      "- Prefer subagents for bounded research, review, or isolated file changes. Keep integration and final verification in your own session.",
+      "- New subagents start with fresh context: include all relevant context and instructions in the task prompt. Avoid delegating trivial single-tool lookups where direct tools are sufficient.",
     )
   }
   return prompt.replace("${OPENCODE_TOOL_GUIDANCE}", instructions.join("\n"))

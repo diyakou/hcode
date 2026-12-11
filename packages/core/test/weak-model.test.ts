@@ -17,6 +17,8 @@ test("small-tier names are flagged weak", () => {
   expect(WeakModel.isWeak(signals({ id: "claude-haiku-4", name: "Haiku" }))).toBe(true)
   expect(WeakModel.isWeak(signals({ id: "gpt-4o-mini", name: "GPT-4o mini" }))).toBe(true)
   expect(WeakModel.isWeak(signals({ id: "gemini-2.0-flash-lite", name: "Flash Lite" }))).toBe(true)
+  expect(WeakModel.isWeak(signals({ id: "gemini-2.5-flash", name: "Flash" }))).toBe(true)
+  expect(WeakModel.isWeak(signals({ id: "flashlight-x", name: "" }))).toBe(false)
 })
 
 test("small context or output budgets are flagged weak", () => {

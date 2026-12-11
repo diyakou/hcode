@@ -107,7 +107,12 @@ export const baseTranscript = (input: {
   readonly messages: ReadonlyArray<SessionMessage.Info>
 }) => {
   const providerMetadataKey = input.model.model.route.providerMetadataKey ?? input.model.model.provider
-  const strict = WeakModel.guidance({ id: input.model.model.id, name: input.model.model.id, limit: input.model.limit })
+  const strict = WeakModel.guidance({
+    id: input.model.model.id,
+    // The catalog name carries tier signals (e.g. "Haiku") the API model id may not.
+    name: input.model.name,
+    limit: input.model.limit,
+  })
   return {
     providerMetadataKey,
     system: [
