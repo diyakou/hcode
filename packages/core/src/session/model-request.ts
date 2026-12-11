@@ -123,12 +123,15 @@ export const baseTranscript = (input: {
     name: input.model.name,
     limit: input.model.limit,
   })
+  const toolNames = input.tools.definitions.map((tool) => tool.name)
+  const delegation = SessionSystemPrompt.delegation(toolNames)
+  const mission = SessionSystemPrompt.mission(toolNames)
   return {
     providerMetadataKey,
     system: [
       SystemPart.make(
         [
-          input.agent.system ? input.agent.system : SessionSystemPrompt.make(input.tools.definitions.map((tool) => tool.name)),
+          input.agent.system ? input.agent.system : SessionSystemPrompt.make(toolNames),
           ...(strict ? [strict] : []),
         ].join("\n\n"),
       ),
@@ -136,9 +139,14 @@ export const baseTranscript = (input: {
         ...SystemPart.make(Instructions.join(input.initial)),
         metadata: { experimental: { instructions: input.initial } },
       },
-      // Overrides (OptimizePlugin) replace the first part wholesale for some models, so the
-      // shared execution rules must ride in their own appended part to reach every model.
-      ...(input.agent.system ? [] : [SystemPart.make(EXECUTION_GUIDANCE)]),
+      // OptimizePlugin replaces part 0; shared guidance must survive in later parts.
+      ...(input.agent.system
+        ? []
+        : [
+            SystemPart.make(EXECUTION_GUIDANCE),
+            ...(delegation ? [SystemPart.make(delegation)] : []),
+            ...(mission ? [SystemPart.make(mission)] : []),
+          ]),
     ].filter((part) => part.text.length > 0),
     messages: toLLMMessages(input.messages, input.model.ref, providerMetadataKey),
   }
