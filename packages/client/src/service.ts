@@ -26,6 +26,8 @@ export type EnsureReason = "missing" | "version-mismatch"
 
 /** Options used to ensure the local OpenCode service is running. */
 export type EnsureOptions = DiscoverOptions & {
+  /** Replace a compatible service that reports a boot failure, once per call. */
+  readonly recoverFailed?: boolean
   /** Service command and arguments. Defaults to `opencode serve --service`. */
   readonly command?: ReadonlyArray<string>
   /** Environment variables added to the inherited service process environment. */

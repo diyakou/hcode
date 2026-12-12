@@ -118,6 +118,28 @@ test("reports a failed registered service", async () => {
   )
 })
 
+test.each(["coordinated", "failed-owner"] as const)("replaces a failed registration once with %s", async (mode) => {
+  await using fixture = await serviceFixture()
+  const registration = fixture.registration
+  const failed = fixture.spawn("failed-owner")
+  await fixture.waitForFile()
+  const pending = ensure({
+    file: registration,
+    version: "test",
+    recoverFailed: true,
+    command: fixture.command(mode),
+  })
+
+  if (mode === "coordinated")
+    await expect(pending).resolves.toEqual(expect.objectContaining({ url: expect.stringMatching(/^http:\/\//) }))
+  else await expect(pending).rejects.toThrow("Background service failed to start")
+
+  const replacement = await Bun.file(registration).json()
+  fixture.track(replacement.pid)
+  expect(replacement.pid).not.toBe(failed.pid)
+  await failed.exited
+})
+
 test("reports overlapping contender failures without recruiting replacements", async () => {
   await using fixture = await serviceFixture()
   const started = Date.now()
