@@ -75,6 +75,16 @@ export const useComposerCommands = (input: { model?: ModelSelection } = {}) => {
   }
 
   command.register("composer", () => [
+    viewCommand({
+      id: "automation.list",
+      title: language.t("automation.title"),
+      slash: "automation",
+      onSelect: async () => {
+        const owner = sessionOwnership.capture()
+        const { DialogAutomation } = await import("@/automation/dialog")
+        owner.run(() => dialog.show(() => <DialogAutomation />))
+      },
+    }),
     modelCommand({
       id: "model.choose",
       title: language.t("command.model.choose"),

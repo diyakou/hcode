@@ -1,8 +1,8 @@
 import { createMemo, type Accessor } from "solid-js"
 import type { SessionInfo } from "@opencode/client/promise"
-import { useGlobal, useServerCtx } from "@/runtime/server/runtime"
+import { useGlobal } from "@/runtime/server/runtime"
 import { sessionPermissionRequest, sessionFormRequest } from "@/session/requests/session-request-tree"
-import { ServerConnection } from "@/runtime/server/registry"
+import type { ServerConnection } from "@/runtime/server/registry"
 import { projectSettingsKey, useSettings } from "@/settings/model"
 
 type ServerData = ReturnType<ReturnType<typeof useGlobal>["ensureServerCtx"]>["data"]
@@ -16,8 +16,11 @@ export function useSessionTabAvatarState(
 ) {
   const global = useGlobal()
   const settings = useSettings()
-  const connection = createMemo(() => global.servers.list().find((item) => ServerConnection.key(item) === server()))
-  const serverCtx = useServerCtx(connection)
+  const serverCtx = createMemo(() => {
+    const key = server()
+
+    return key ? global.serverCtx(key) : undefined
+  })
 
   const requests = createMemo(() => {
     const ctx = serverCtx()
@@ -26,7 +29,7 @@ export function useSessionTabAvatarState(
 
     const project = projectSettingsKey(ctx.sdk.scope, ctx.data.session.get(sessionId())?.projectID)
 
-    return sessionRequests(ctx.data, sessionId(), !!root?.(), settings.permissions.autoApproves(project))
+    return sessionRequests(ctx.data, sessionId(), settings.permissions.autoApproves(project))
   })
 
   const needsAttention = createMemo(() => requests().permission || requests().form)
@@ -42,26 +45,23 @@ export function useSessionTabAvatarState(
 
     if (needsAttention()) return false
 
-    if (root?.())
-      return data.session
-        .list()
-        .some((session) => data.session.root(session.id) === sessionId() && sessionBusy(data, session.id))
+    const id = sessionId()
 
-    return sessionBusy(data, sessionId())
+    if (sessionBusy(data, id)) return true
+
+    return !!root?.() && data.session.family(id).some((child) => child !== id && sessionBusy(data, child))
   })
 
   return { unread, loading, attention: needsAttention }
 }
 
-// Pending permission and form requests anywhere in the session (or its family, for roots).
-export function sessionRequests(data: ServerData, sessionId: string, root: boolean, autoApprove: boolean) {
-  const sessions = root
-    ? [...new Set([sessionId, ...data.session.family(sessionId)])].flatMap((id) => {
-        const info = data.session.get(id)
+// The request tree restricts the indexed family to this session and its descendants.
+export function sessionRequests(data: ServerData, sessionId: string, autoApprove: boolean) {
+  const sessions = [...new Set([sessionId, ...data.session.family(sessionId)])].flatMap((id) => {
+    const info = data.session.get(id)
 
-        return info ? [info] : []
-      })
-    : data.session.list()
+    return info ? [info] : []
+  })
 
   return {
     permission: !autoApprove && !!sessionPermissionRequest(sessions, data.session.permission.list, sessionId),

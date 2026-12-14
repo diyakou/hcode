@@ -204,10 +204,68 @@ function successfulGrep(inboxID: string): V2Event[] {
   ]
 }
 
+function handoff(name: "subagent" | "shell", background?: boolean, notificationID?: string): SessionMessageAssistantTool {
+  return {
+    type: "tool",
+    name,
+    id: `call_${name}`,
+    state: {
+      status: "completed",
+      input: background === undefined ? {} : { background },
+      metadata:
+        name === "shell"
+          ? { status: "running", shellID: "sh_1" }
+          : { status: "running", sessionID: "ses_child", ...(notificationID ? { notificationID } : {}) },
+      content: [{ type: "text", text: "running" }],
+    },
+    time: { created: 2, completed: 3 },
+  }
+}
+
+function history(id: string, ...tools: SessionMessageAssistantTool[]): SessionMessageInfo[] {
+  return [
+    {
+      id: "msg_launch",
+      type: "assistant",
+      agent: "build",
+      model: { providerID: "test", id: "test-model" },
+      content: tools,
+      time: { created: 2, completed: 3 },
+    },
+    { id, type: "user", text: "hello", time: { created: 1 } },
+  ]
+}
+
+function report(id: string, metadata: Record<string, string>, cancelled = false): V2Event[] {
+  return [
+    {
+      id: `evt_${id}`,
+      created: 4,
+      type: "session.inbox.enqueued",
+      durable: { aggregateID: "ses_1", seq: 4, version: 1 },
+      data: {
+        sessionID: "ses_1",
+        inboxID: id,
+        item: { type: "synthetic", delivery: "steer", payload: { text: "result", metadata } },
+      },
+    },
+    cancelled
+      ? {
+          id: `evt_cancel_${id}`,
+          created: 5,
+          type: "session.inbox.cancelled",
+          durable: { aggregateID: "ses_1", seq: 5, version: 1 },
+          data: { sessionID: "ses_1", inboxID: id },
+        }
+      : prompted(id),
+  ]
+}
+
 // Runs one non-interactive prompt against a mocked SDK. `turn` produces the
 // live events the prompt admission triggers, keyed by the generated message ID.
 async function run(input: {
   turn: (inboxID: string) => V2Event[]
+  subscribe?: (send: (...events: V2Event[]) => void) => void
   pendingForms?: FormInfo[]
   attached?: boolean
   format?: "default" | "json"
@@ -222,6 +280,11 @@ async function run(input: {
   const sdk = OpenCode.make({ baseUrl: "https://opencode.test" })
   const values: V2Event[] = [{ id: "evt_connected", type: "server.connected", data: {} }]
   let wake: (() => void) | undefined
+  input.subscribe?.((...events) => {
+    values.push(...events)
+    wake?.()
+    wake = undefined
+  })
   const wait = Promise.withResolvers<void>()
   const stream = (async function* (): AsyncGenerator<V2Event, void, unknown> {
     while (true) {
@@ -313,6 +376,156 @@ afterEach(() => {
 })
 
 describe("runNonInteractivePrompt", () => {
+  test("waits across parent idle for both a child report and a foreground shell handoff", async () => {
+    const send = Promise.withResolvers<(...events: V2Event[]) => void>()
+    const first = Promise.withResolvers<void>()
+    const second = Promise.withResolvers<void>()
+    const resumed = Promise.withResolvers<void>()
+    const child = { source: "subagent", childID: "ses_child", state: "completed" }
+    const shell = { source: "shell", shellID: "sh_1", state: "completed" }
+    const reports: SessionMessageInfo[] = []
+    let finished = false
+    const task = capture({
+      format: "json",
+      subscribe: send.resolve,
+      turn: (id) => [prompted(id), settled()],
+      wait: async () => {
+        if (reports.length === 2) {
+          await resumed.promise
+          finished = true
+        }
+      },
+      messages: (id) => {
+        if (!reports.length) first.resolve()
+        if (reports.length === 1) second.resolve()
+        const messages = history(id, handoff("subagent"), handoff("shell", false))
+        messages.unshift(...reports.toReversed())
+        if (finished)
+          messages.unshift({
+            id: "msg_final",
+            type: "assistant",
+            agent: "build",
+            model: { providerID: "test", id: "test-model" },
+            content: [{ type: "text", text: "combined answer" }],
+            time: { created: 6, completed: 7 },
+          })
+        return messages
+      },
+    })
+    const push = await send.promise
+    await Promise.race([first.promise, task])
+    reports.push({ type: "synthetic", id: "msg_child", text: "result", metadata: child, time: { created: 4 } })
+    push(...report("msg_child", child), settled())
+    await Promise.race([second.promise, task])
+    reports.push({ type: "synthetic", id: "msg_shell", text: "result", metadata: shell, time: { created: 5 } })
+    push(...report("msg_shell", shell), settled())
+    resumed.resolve()
+    const output = await task
+    expect(output.stdout.match(/combined answer/g)).toHaveLength(1)
+    expect(output.stdout.match(/"type":"tool_use"/g)).toHaveLength(2)
+  })
+
+  test("matches a live child report that precedes discovery of its launch in history", async () => {
+    const metadata = { source: "subagent", childID: "ses_child", state: "completed" }
+    const sdk = await run({
+      turn: (id) => [prompted(id), ...report("msg_report", metadata), settled()],
+      messages: (id) => [
+        { type: "synthetic", id: "msg_report", text: "result", metadata, time: { created: 4 } },
+        ...history(id, handoff("subagent")),
+      ],
+    })
+    expect(sdk.experimental.session.wait).toHaveBeenCalledTimes(2)
+  })
+
+  test("a previous report cannot settle a later launch of the same child", async () => {
+    const metadata = { source: "subagent", childID: "ses_child", state: "completed" }
+    const send = Promise.withResolvers<(...events: V2Event[]) => void>()
+    const projected = Promise.withResolvers<void>()
+    const task = capture({
+      format: "json",
+      subscribe: send.resolve,
+      turn: (id) => [prompted(id), ...report("msg_previous", metadata), settled()],
+      messages: (id) => {
+        projected.resolve()
+        const messages = history(id, handoff("subagent"))
+        messages.splice(1, 0, {
+          type: "synthetic",
+          id: "msg_previous",
+          text: "previous result",
+          metadata,
+          time: { created: 1 },
+        })
+        return messages
+      },
+    })
+    const push = await send.promise
+    await projected.promise
+    push(...report("msg_current", metadata), executionFailed("current report failed"))
+    const output = await task
+    expect(output.stdout).toContain("current report failed")
+    expect(output.exitCode).toBe(1)
+  })
+
+  test("a stale cancellation cannot settle a reused child with a new notification ID", async () => {
+    const metadata = { source: "subagent", childID: "ses_child", state: "completed" }
+    const send = Promise.withResolvers<(...events: V2Event[]) => void>()
+    const projected = Promise.withResolvers<void>()
+    const task = capture({
+      format: "json",
+      subscribe: send.resolve,
+      turn: (id) => [prompted(id), ...report("msg_previous", metadata, true), settled()],
+      messages: (id) => {
+        projected.resolve()
+        return history(id, handoff("subagent", true, "msg_current"))
+      },
+    })
+    const push = await send.promise
+    await projected.promise
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    push(...report("msg_current", metadata), executionFailed("current report failed"))
+    const output = await task
+    expect(output.stdout).toContain("current report failed")
+    expect(output.exitCode).toBe(1)
+  })
+
+  test("matches a current cancellation before discovering the launch in history", async () => {
+    const metadata = { source: "subagent", childID: "ses_child", state: "completed" }
+    const sdk = await run({
+      turn: (id) => [prompted(id), ...report("msg_current", metadata, true), settled()],
+      messages: (id) => history(id, handoff("subagent", true, "msg_current")),
+    })
+    expect(sdk.experimental.session.wait).toHaveBeenCalledTimes(2)
+  })
+
+  test("ignores explicit background servers and jobs launched before this prompt", async () => {
+    const sdk = await run({
+      turn: (id) => [prompted(id), settled()],
+      messages: (id) => [...history(id, handoff("shell", true)), ...history("msg_old", handoff("subagent"))],
+      wait: async () => {},
+    })
+    expect(sdk.experimental.session.wait).toHaveBeenCalledTimes(1)
+  })
+
+  test("a parent failure ends the wait for a pending child report", async () => {
+    const send = Promise.withResolvers<(...events: V2Event[]) => void>()
+    const projected = Promise.withResolvers<void>()
+    const task = capture({
+      format: "json",
+      subscribe: send.resolve,
+      turn: (id) => [prompted(id), settled()],
+      messages: (id) => {
+        projected.resolve()
+        return history(id, handoff("subagent"))
+      },
+    })
+    const push = await send.promise
+    await projected.promise
+    push(executionFailed("resume failed"))
+    const output = await task
+    expect(output.exitCode).toBe(1)
+    expect(output.stdout).toContain("resume failed")
+  })
+
   test("keeps formatted tool output and compact tool metadata in JSON", async () => {
     const output = await capture({ format: "json", turn: successfulGrep })
     const events = output.stdout

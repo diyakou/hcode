@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test"
-import type { OpenCodeEvent, SessionMessageInfo } from "@opencode/client/promise"
+import type { AutomationInfo, OpenCodeEvent, SessionMessageInfo } from "@opencode/client/promise"
 import { Permission } from "@opencode/schema/permission"
 import { Model } from "@opencode/schema/model"
 import { Worktree } from "@opencode/schema/worktree"
@@ -47,6 +47,8 @@ export type MockFileContent =
 
 export interface MockServerConfig {
   server?: string
+  automations?: readonly AutomationInfo[]
+  onAutomationAction?: (action: "run" | "pause" | "resume" | "delete", id: string) => void
   // The machine name `/api/info` reports; omitted like a server that predates it.
   hostname?: string
   provider: Resolvable<MockProviderCatalog>
@@ -605,6 +607,18 @@ function mockHandlers(
   },
 ) {
   const noContent = Effect.succeed(HttpApiSchema.NoContent.make())
+  const automations = new Map(config.automations?.map((item) => [item.id, item] as const))
+  const updateAutomation = (id: string, action: "run" | "pause" | "resume") =>
+    Effect.gen(function* () {
+      const item = automations.get(id)
+      if (!item) return yield* new MockNotFound({ message: `Automation ${id} not found` })
+      const updated: AutomationInfo = action === "run"
+        ? { ...item, runCount: item.runCount + 1, lastOutcome: "fired" }
+        : { ...item, status: action === "pause" ? "paused" : "active" }
+      automations.set(id, updated)
+      config.onAutomationAction?.(action, id)
+      return { data: updated }
+    })
   const delay = config.messageDelay === undefined ? Effect.void : Effect.sleep(Duration.millis(config.messageDelay))
   const configEntries = config.configEntries ?? []
 
@@ -737,6 +751,18 @@ function mockHandlers(
         }),
       )
       .handleAll({
+        automationList: (ctx) => Effect.sync(() => ({
+          data: [...automations.values()].filter((item) => !ctx.query.sessionID || item.sessionID === ctx.query.sessionID),
+        })),
+        automationRun: (ctx) => updateAutomation(ctx.params.automationID, "run"),
+        automationPause: (ctx) => updateAutomation(ctx.params.automationID, "pause"),
+        automationResume: (ctx) => updateAutomation(ctx.params.automationID, "resume"),
+        automationDelete: (ctx) => Effect.gen(function* () {
+          const id = ctx.params.automationID
+          if (!automations.delete(id)) return yield* new MockNotFound({ message: `Automation ${id} not found` })
+          config.onAutomationAction?.("delete", id)
+          return yield* noContent
+        }),
         info: () =>
           Effect.succeed({
             version: "2.0.0",

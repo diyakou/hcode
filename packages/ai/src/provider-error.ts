@@ -61,10 +61,28 @@ const patterns = [
   /range of input length should be/i,
   /too many tokens/i,
   /token limit exceeded/i,
-  /request_too_large/i,
 ]
 
-const payloadPatterns = [/request entity too large/i, /payload too large/i, /request too large/i]
+const payloadPatterns = [
+  /\b(?:request(?: entity| body)?|payload)(?: is)? too large\b(?! for the model'?s configured input limit)/i,
+  /\b(?:request|payload)_too_large\b/i,
+  /\bdecoded body exceeds [\d,]+ bytes\b/i,
+  /\brequest bodies must be at most [\d.]+\s*(?:bytes?|[kmg]i?b)\b/i,
+  /\bmessage size \([\d,]+ bytes\) exceeds [\d.]+\s*mb limit\b/i,
+  /\brequest size exceeds the limit of [\d.]+\s*(?:bytes?|[kmg]i?b)\b/i,
+  /\bexceeds the body size limit\b/i,
+  /\brequest exceeds the maximum (?:size|number of bytes)\b/i,
+]
+
+const mediaPatterns = [
+  /\btoo much media\b/i,
+  /\btoo many (?:images?|pdfs?|documents?|videos?|audios?|media files?|attachments?)\b(?!\s*(?:pages?|tokens?|pixels?|px|bytes?|generation))/i,
+  /\b(?:image|pdf|document|video|audio|attachment) count exceeds (?:the )?(?:max(?:imum)?|limit)\b/i,
+  /\brequest contains \d+ (?:images?|pdfs?|documents?|videos?|audios?|attachments?),?\s*exceeding (?:the )?(?:max(?:imum)?|limit)\b/i,
+  /\bnumber of (?:the )?(?:input )?(?:images?|pdfs?|documents?|videos?|audios?|attachments?)\b(?:\s*\(\d+\))? exceeds? (?:the )?(?:max(?:imum)?|limit)\b/i,
+  /\b(?:exceed(?:s|ed|ing) (?:the )?max(?:imum)? (?:allowed )?(?:number|count) of|at most \d+ (?:new )?|a request may include (?:one|\d+) )\s*(?:image|pdf|document|video|audio|attachment)s?\b(?!\s*(?:pages?|pixels?|tokens?|bytes?|[kmg]i?b|generation))/i,
+  /\b(?:images?|pdfs?|videos?|audios?|attachments?) exceed(?:s|ed)? the api limit\b/i,
+]
 
 const exclusions = [
   /^(throttling error|service unavailable):/i,
@@ -77,6 +95,7 @@ const exclusions = [
 ]
 
 export const isContextOverflow = (message: string) =>
+  !isPayloadTooLarge(message) &&
   !exclusions.some((pattern) => pattern.test(message)) &&
   (patterns.some((pattern) => pattern.test(message)) || /^4(?:00|13)\s*(status code)?\s*\(no body\)/i.test(message))
 
@@ -97,6 +116,11 @@ export const isRetryable = (error: AIError) => {
   if (CONVERSATION_CONFLICT.test(error.reason.body ?? "") || CONVERSATION_CONFLICT.test(error.reason.message))
     return false
   if (error.reason._tag === "InvalidRequest" && error.reason.http?.status === 409) return false
+  if (
+    error.reason._tag === "InvalidRequest" &&
+    (error.reason.classification === "media-limit" || error.reason.classification === "payload-too-large")
+  )
+    return false
   const override = error.reason.http?.headers["x-should-retry"]
   if (override === "true") return true
   if (override === "false") return false
@@ -218,6 +242,7 @@ const decodeMessage = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Union([
       messageAt({ error: Schema.Struct({ message: Message }) }, (body) => body.error.message),
+      messageAt({ detail: Schema.Struct({ message: Message }) }, (body) => body.detail.message),
       messageAt(
         { detail: Schema.Struct({ error: Schema.Struct({ message: Message }) }) },
         (body) => body.detail.error.message,
@@ -277,6 +302,19 @@ export function classifyProviderFailure(input: ProviderFailure): AIError["reason
   if (codes.some((code) => CONVERSATION_CONFLICT.test(code)) || CONVERSATION_CONFLICT.test(text))
     return new InvalidRequestError(details)
 
+  const attachmentStatus =
+    input.status === undefined || input.status === 400 || input.status === 413 || input.status === 422 || input.status === 502
+  if (attachmentStatus && !codes.includes("throttlingexception") && !RATE_LIMIT_TEXT.test(text)) {
+    if (
+      codes.some((code) => /^(?:too_many_(?:images|pdfs|documents|videos|audios|attachments|files)|media_limit_exceeded|attachment_limit_exceeded)$/.test(code)) ||
+      mediaPatterns.some((pattern) => pattern.test(text))
+    )
+      return new InvalidRequestError({ ...details, classification: "media-limit" })
+    // Gateways sometimes wrap byte caps in context_length_exceeded. A token-only 413 still uses overflow recovery.
+    if (codes.includes("request_too_large") || codes.includes("payload_too_large") || isPayloadTooLarge(text))
+      return new InvalidRequestError({ ...details, classification: "payload-too-large" })
+  }
+
   const overflowByGateway = [input.data, body, input.message].some(gatewayContextOverflow)
   const isPlanOverflow =
     /درخواست شما شامل [\d۰-۹٠-٩,٬]+ توکن است/.test(text) ||
@@ -287,7 +325,6 @@ export function classifyProviderFailure(input: ProviderFailure): AIError["reason
     clientScoped &&
     (codes.includes("context_length_exceeded") ||
       codes.includes("model_context_window_exceeded") ||
-      codes.includes("request_too_large") ||
       isPlanOverflow ||
       // 429 bodies are throttles even when their wording matches an overflow phrase, e.g. Cerebras's
       // "too many tokens processed". Text matching stays on for 4xx and mid-stream errors without a status,
@@ -297,8 +334,7 @@ export function classifyProviderFailure(input: ProviderFailure): AIError["reason
         (isContextOverflow(text) || overflowByGateway)))
   )
     return new InvalidRequestError({ ...details, classification: "context-overflow" })
-  if (input.status === 413 || isPayloadTooLarge(text))
-    return new InvalidRequestError({ ...details, classification: "payload-too-large" })
+  if (input.status === 413) return new InvalidRequestError({ ...details, classification: "payload-too-large" })
   if (codes.some((code) => CONTENT_POLICY_CODES.has(code)) || (clientScoped && CONTENT_POLICY_TEXT.test(input.message)))
     return new ContentPolicyError(details)
   if (
@@ -386,6 +422,7 @@ function providerCodes(value: unknown) {
   if (!isRecord(decoded)) return []
   const error = isRecord(decoded.error) ? decoded.error : undefined
   const detail = isRecord(decoded.detail) ? decoded.detail : undefined
+  const nested = detail && isRecord(detail.error) ? detail.error : undefined
   const inner = error && isRecord(error.innererror) ? error.innererror : undefined
   const metadata = error && isRecord(error.metadata) ? error.metadata : undefined
   const response = isRecord(decoded.response) ? decoded.response : undefined
@@ -394,6 +431,9 @@ function providerCodes(value: unknown) {
   return [
     decoded.code,
     detail?.code,
+    detail?.type,
+    nested?.code,
+    nested?.type,
     ...awsErrorType(decoded.__type),
     ...awsErrorType(decoded.code),
     decoded.error_type,

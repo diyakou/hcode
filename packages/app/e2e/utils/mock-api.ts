@@ -41,6 +41,7 @@ const Query = Schema.Struct({
 })
 
 const SessionParams = { sessionID: Schema.String }
+const AutomationParams = { automationID: Schema.String }
 
 const PtyParams = { ptyID: Pty.ID }
 
@@ -49,6 +50,12 @@ const NoContent = HttpApiSchema.NoContent
 export class MockNotFound extends Schema.TaggedError<MockNotFound>()("MockNotFound", {
   message: Schema.String,
 }) {}
+
+const AutomationMutation = {
+  params: AutomationParams,
+  success: Json,
+  error: MockNotFound.pipe(HttpApiSchema.status(404)),
+}
 
 export class MockBadRequest extends Schema.TaggedError<MockBadRequest>()("MockBadRequest", {
   message: Schema.String,
@@ -256,6 +263,17 @@ const Group = HttpApiGroup.make("mock")
     }),
   )
   .add(HttpApiEndpoint.post("fsWatch", "/api/experimental/fs/watch", { success: NoContent }))
+  .add(HttpApiEndpoint.get("automationList", "/api/experimental/automation", {
+    query: { sessionID: Schema.optionalKey(Schema.String) },
+    success: Json,
+  }))
+  .add(HttpApiEndpoint.post("automationRun", "/api/experimental/automation/:automationID/run", AutomationMutation))
+  .add(HttpApiEndpoint.post("automationPause", "/api/experimental/automation/:automationID/pause", AutomationMutation))
+  .add(HttpApiEndpoint.post("automationResume", "/api/experimental/automation/:automationID/resume", AutomationMutation))
+  .add(HttpApiEndpoint.delete("automationDelete", "/api/experimental/automation/:automationID", {
+    ...AutomationMutation,
+    success: NoContent,
+  }))
   .add(HttpApiEndpoint.delete("fsUnwatch", "/api/experimental/fs/watch", { success: NoContent }))
   .add(HttpApiEndpoint.get("shell", "/api/shell", { success: Json }))
   .add(

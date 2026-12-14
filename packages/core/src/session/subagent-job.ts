@@ -11,7 +11,7 @@ type Recovery = Extract<Job.Recovery, { kind: "subagent" }>
 
 export interface Interface {
   start: (recovery: Recovery) => Effect.Effect<Job.Info>
-  background: (recovery: Recovery) => Effect.Effect<void>
+  background: (recovery: Recovery) => Effect.Effect<Job.Info["notificationID"]>
   notify: (recovery: Recovery, startedAt: number) => Effect.Effect<void>
 }
 
@@ -64,6 +64,7 @@ const make: Effect.Effect<Interface, never, Session.Service | Job.Service | Scop
     background: Effect.fn("SubagentJob.background")(function* (recovery: Recovery) {
       const info = yield* jobs.background(recovery.childSessionID)
       if (info) yield* notify(recovery, info.started_at)
+      return info?.notificationID
     }),
     notify,
   })

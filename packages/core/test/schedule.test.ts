@@ -1429,6 +1429,12 @@ describe("Schedule", () => {
         expect(yield* bad("return await tools.opencode.schedule_create({})")).toMatchObject({
           reason: "Tool opencode.schedule_create cannot be used inside a schedule check",
         })
+        for (const operation of ["create", "run", "pause", "resume", "delete"]) {
+          const path = `opencode.automation_${operation}`
+          expect(yield* bad(`return await tools.${path}({})`)).toMatchObject({
+            reason: `Tool ${path} cannot be used inside a schedule check`,
+          })
+        }
 
         agentRules = [{ action: "execute", resource: "*", effect: "deny" }]
         expect(yield* bad("return true")).toMatchObject({ _tag: "Permission.BlockedError" })

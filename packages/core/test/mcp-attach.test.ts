@@ -16,7 +16,7 @@ import { Session } from "@opencode/core/session"
 import { Tool } from "@opencode/core/tool"
 import { McpTool } from "@opencode/core/tool/mcp"
 import { LayerNode } from "@opencode/util/effect/layer-node"
-import { Effect, Exit, Layer, Schedule, Scope, Stream } from "effect"
+import { Effect, Exit, Fiber, Layer, Schedule, Scope, Stream } from "effect"
 import { hostEnvironmentLayer } from "./fixture/environment"
 import { tempLocationLayer } from "./fixture/location"
 import { testEffect } from "./lib/effect"
@@ -27,7 +27,7 @@ import { executeTool, toolIdentity } from "./lib/tool"
 const unused = () => Effect.die("unused integration service")
 
 const it = testEffect(
-  AppNodeBuilder.build(LayerNode.group([Tool.node, McpTool.node, Mcp.node, Bus.node]), [
+  AppNodeBuilder.build(LayerNode.group([Tool.node, McpTool.node, Mcp.node, Bus.node, Location.node]), [
     Location.node.replace(tempLocationLayer),
     Environment.node.replace(hostEnvironmentLayer),
     Integration.node.replace(
@@ -68,7 +68,7 @@ const clientServer = (label: string, tools: ReadonlyArray<string>) =>
       Effect.promise(() => server.connect(transport)),
       () => Effect.promise(() => server.close()),
     )
-    return { server, client, sessions }
+    return { server, client, sessions, transport }
   })
 
 /** Forwards a transport, answering `tools/list` with an error while `state.fail` is set. */
@@ -235,6 +235,43 @@ it.live("stacks a second attach under the same name and keeps the first connecte
     expect(result.output?.output).toBe("second:shared")
     expect(first.sessions).toEqual([])
     expect(first.server.isConnected()).toBe(true)
+  }),
+)
+
+it.live("publishes custom notifications only from the active attachment in its location", () =>
+  Effect.gen(function* () {
+    const mcp = yield* Mcp.Service
+    const bus = yield* Bus.Service
+    const location = yield* Location.Service
+    const first = yield* clientServer("first", ["shared"])
+    const second = yield* clientServer("second", ["shared"])
+    yield* mcp.attach("tui", first.client)
+    const scope = yield* Scope.fork(yield* Effect.scope)
+    yield* mcp.attach("tui", second.client).pipe(Scope.provide(scope))
+    const method = "notifications/example/updated"
+    const send = (transport: Transport, value: string) =>
+      Effect.promise(() => transport.send({ jsonrpc: "2.0", method, params: { value } }))
+    const next = () => bus.subscribe(Mcp.Notification).pipe(
+      Stream.runHead,
+      Effect.forkScoped({ startImmediately: true }),
+    )
+    const active = yield* next()
+    yield* send(first.transport, "hidden")
+    yield* send(second.transport, "active")
+    expect(yield* Fiber.join(active)).toMatchObject({
+      _tag: "Some",
+      value: {
+        location: { directory: location.directory, workspaceID: location.workspaceID },
+        data: { server: "tui", method, params: { value: "active" } },
+      },
+    })
+    yield* Scope.close(scope, Exit.void)
+    const restored = yield* next()
+    yield* send(first.transport, "restored")
+    expect(yield* Fiber.join(restored)).toMatchObject({
+      _tag: "Some",
+      value: { data: { server: "tui", method, params: { value: "restored" } } },
+    })
   }),
 )
 

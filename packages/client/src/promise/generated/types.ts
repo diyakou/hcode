@@ -337,6 +337,15 @@ export type ScheduleStatus = "active" | "paused" | "done"
 
 export type ScheduleOutcome = "fired" | "late" | "checked" | "expired" | "skipped" | "disabled" | "failed"
 
+export type AutomationTriggerEvent = { type: "event"; server: string; event: string }
+
+export type AutomationAction =
+  | { type: "prompt"; prompt: string }
+  | { type: "code"; code: string; args?: JsonValue }
+  | { type: "shell"; command: string }
+
+export type AutomationID = string
+
 export type ArtifactCapability = "static" | "server-code" | "sqlite" | "durable-objects"
 
 export type ArtifactID = string
@@ -2189,6 +2198,13 @@ export type FormReplied = {
 
 export type ScheduleWhen = ScheduleWhenIn | ScheduleWhenAt | ScheduleWhenEvery | ScheduleWhenCron
 
+export type AutomationTrigger =
+  | ScheduleWhenIn
+  | ScheduleWhenAt
+  | ScheduleWhenEvery
+  | ScheduleWhenCron
+  | AutomationTriggerEvent
+
 export type ArtifactContent = { info: ArtifactInfo; files: { [x: string]: string } }
 
 export type SessionInboxMove = {
@@ -2335,6 +2351,7 @@ export type ConfigEntry =
         enterprise?: { url?: string }
         username?: string
         timezone?: string
+        automations?: boolean
         permissions?: PermissionRuleset
         policies?: Array<{
           action:
@@ -2419,6 +2436,7 @@ export type ConfigEntry =
                         auth_server_metadata_url?: string
                       }
                     | false
+                  pool?: boolean
                   disabled?: boolean
                   codemode?: boolean
                   timeout?: { startup?: number; catalog?: number; execution?: number }
@@ -2426,7 +2444,12 @@ export type ConfigEntry =
                 }
           }
         }
-        compaction?: { auto?: boolean; keep?: { tokens?: number }; buffer?: ConfigCompactionPercent | number }
+        compaction?: {
+          auto?: boolean
+          background?: boolean
+          keep?: { tokens?: number }
+          buffer?: ConfigCompactionPercent | number
+        }
         skills?: Array<string>
         commands?: {
           [x: string]: {
@@ -2503,6 +2526,7 @@ export type ConfigEntry =
           background_compaction?: boolean
           media_blob?: boolean
           image_generate?: boolean | { model?: string | { providerID: string; model: string; variant?: string } }
+          mcp_events?: boolean
           schedules?: boolean
           artifacts?: boolean
           subagent_depth?: number
@@ -2616,6 +2640,23 @@ export type ScheduleInfo = {
   runCount: number
   lastFiredAt?: number
   lastOutcome?: ScheduleOutcome
+  lastOutput?: string
+  time: { created: number; updated: number }
+}
+
+export type AutomationInfo = {
+  name: string
+  trigger: AutomationTrigger
+  action: AutomationAction
+  sessionID: SessionID
+  id: AutomationID
+  location: LocationRef
+  tz: string
+  status: ScheduleStatus
+  nextDueAt?: number
+  runCount: number
+  lastRunAt?: number
+  lastOutcome?: "fired" | "late" | "failed" | "disabled"
   lastOutput?: string
   time: { created: number; updated: number }
 }
@@ -3187,6 +3228,14 @@ export type ScheduleNotFoundError = {
 }
 export const isScheduleNotFoundError = (value: unknown): value is ScheduleNotFoundError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "ScheduleNotFoundError"
+
+export type AutomationNotFoundError = {
+  readonly _tag: "AutomationNotFoundError"
+  readonly automationID: string
+  readonly message: string
+}
+export const isAutomationNotFoundError = (value: unknown): value is AutomationNotFoundError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "AutomationNotFoundError"
 
 export type ArtifactNotFoundError = {
   readonly _tag: "ArtifactNotFoundError"
@@ -4084,6 +4133,7 @@ export type ExperimentalMcpAddInput = {
               readonly auth_server_metadata_url?: string
             }
           | false
+        readonly pool?: boolean
         readonly disabled?: boolean
         readonly codemode?: boolean
         readonly timeout?: { readonly startup?: number; readonly catalog?: number; readonly execution?: number }
@@ -4590,6 +4640,47 @@ export type ExperimentalScheduleResumeOutput = { data: ScheduleInfo }["data"]
 export type ExperimentalScheduleDeleteInput = { readonly scheduleID: string }
 
 export type ExperimentalScheduleDeleteOutput = void
+
+export type ExperimentalAutomationCreateInput = {
+  readonly name: string
+  readonly trigger:
+    | { readonly type: "in"; readonly in: string; readonly tz?: string }
+    | { readonly type: "at"; readonly at: string; readonly tz?: string }
+    | { readonly type: "every"; readonly every: string; readonly tz?: string }
+    | { readonly type: "cron"; readonly cron: string; readonly tz?: string }
+    | { readonly type: "event"; readonly server: string; readonly event: string }
+  readonly action:
+    | { readonly type: "prompt"; readonly prompt: string }
+    | { readonly type: "code"; readonly code: string; readonly args?: JsonValue }
+    | { readonly type: "shell"; readonly command: string }
+  readonly sessionID: string
+}
+
+export type ExperimentalAutomationCreateOutput = { data: AutomationInfo }["data"]
+
+export type ExperimentalAutomationListInput = { readonly sessionID?: string | undefined }
+
+export type ExperimentalAutomationListOutput = { data: Array<AutomationInfo> }["data"]
+
+export type ExperimentalAutomationGetInput = { readonly automationID: string }
+
+export type ExperimentalAutomationGetOutput = { data: AutomationInfo }["data"]
+
+export type ExperimentalAutomationRunInput = { readonly automationID: string }
+
+export type ExperimentalAutomationRunOutput = { data: AutomationInfo }["data"]
+
+export type ExperimentalAutomationPauseInput = { readonly automationID: string }
+
+export type ExperimentalAutomationPauseOutput = { data: AutomationInfo }["data"]
+
+export type ExperimentalAutomationResumeInput = { readonly automationID: string }
+
+export type ExperimentalAutomationResumeOutput = { data: AutomationInfo }["data"]
+
+export type ExperimentalAutomationDeleteInput = { readonly automationID: string }
+
+export type ExperimentalAutomationDeleteOutput = void
 
 export type ExperimentalArtifactsProvidersInput = {
   readonly location?: { readonly directory?: string | undefined } | undefined

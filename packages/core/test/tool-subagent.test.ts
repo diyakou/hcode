@@ -265,7 +265,7 @@ describe("SubagentTool", () => {
               type: "tool-call",
               id: "call-completion-replay",
               name: SubagentTool.name,
-              input: { agent: "reviewer", description: "background review", prompt: "review", background: true },
+              input: { agent: "reviewer", description: "background review", prompt: "review" },
             },
           })
           const marker = yield* Deferred.await(admitted)
@@ -415,7 +415,7 @@ describe("SubagentTool", () => {
               type: "tool-call",
               id: "call-configured-nested-subagent",
               name: SubagentTool.name,
-              input: { agent: "reviewer", description: "nested", prompt: "should run" },
+              input: { agent: "reviewer", description: "nested", prompt: "should run", background: false },
             },
           })
 
@@ -457,7 +457,14 @@ describe("SubagentTool", () => {
               type: "tool-call",
               id: "call-subagent",
               name: SubagentTool.name,
-              input: { agent: "reviewer", description: "review", prompt: "review this", model: "", sessionID: "" },
+              input: {
+                agent: "reviewer",
+                description: "review",
+                prompt: "review this",
+                model: "",
+                sessionID: "",
+                background: false,
+              },
             },
           })
 
@@ -487,10 +494,11 @@ describe("SubagentTool", () => {
               type: "tool-call",
               id: "call-subagent-fallback",
               name: SubagentTool.name,
-              input: { agent: "fallback", description: "fallback", prompt: "fallback" },
+              input: { agent: "fallback", description: "fallback", prompt: "fallback", run_in_background: false },
             },
           })
           const fallbackChild = yield* sessions.get(outputSessionID(fallback.metadata))
+          expect(fallback.metadata).toEqual({ sessionID: fallbackChild.id, status: "completed" })
           expect(fallbackChild).toMatchObject({ parentID: parent.id, model: parentModel })
         }),
       ),
@@ -617,7 +625,7 @@ describe("SubagentTool", () => {
     ),
   )
 
-  it.live("continues an existing child session", () =>
+  it.live("continues an existing child session in the background by default", () =>
     Effect.acquireRelease(
       Effect.promise(() => tmpdir()),
       (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
@@ -667,7 +675,11 @@ describe("SubagentTool", () => {
               message.type === "user" ? [message.payload.text] : [],
             ),
           ).toEqual([expect.stringContaining("\nreview this"), "continue this"])
-          expect(second.content).toEqual([{ type: "text", text: completedOutput(childID) }])
+          expect(second).toMatchObject({
+            status: "completed",
+            output: { sessionID: childID, status: "running" },
+            metadata: { sessionID: childID, status: "running" },
+          })
         }),
       ),
     ),
@@ -726,7 +738,7 @@ describe("SubagentTool", () => {
     ),
   )
 
-  it.live("follow-ups to a running background child return immediately and notify once", () =>
+  it.live("background follow-ups return immediately and a foreground follow-up waits for the same child", () =>
     Effect.acquireRelease(
       Effect.promise(() => tmpdir()),
       (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
@@ -751,6 +763,13 @@ describe("SubagentTool", () => {
           yield* jobs.start({
             id: child.id,
             type: SubagentTool.name,
+            recovery: {
+              kind: "subagent",
+              parentSessionID: parent.id,
+              childSessionID: child.id,
+              agent: "reviewer",
+              description: "follow up",
+            },
             run: Deferred.await(gate).pipe(Effect.as("done")),
           })
           const notified = yield* bus.subscribe(SessionEvent.InboxEnqueued).pipe(
@@ -771,16 +790,36 @@ describe("SubagentTool", () => {
               },
             }).pipe(Effect.timeout("2 seconds"))
 
-          const launched = yield* followUp("call-launch", { background: true })
+          const launched = yield* followUp("call-launch", {})
           const steered = yield* followUp("call-steer", { background: true })
-          const unflagged = yield* followUp("call-steer-foreground", {})
+          const unflagged = yield* followUp("call-steer-again", {})
           ;[launched, steered, unflagged].forEach((result) =>
             expect(result).toMatchObject({ metadata: { sessionID: child.id, status: "running" } }),
           )
 
+          const admitted = yield* bus.subscribe(SessionEvent.InboxEnqueued).pipe(
+            Stream.filter((event) => event.data.sessionID === child.id && event.data.item.type === "user"),
+            Stream.take(1),
+            Stream.runCollect,
+            Effect.forkScoped({ startImmediately: true }),
+          )
+          const foreground = yield* followUp("call-foreground", { background: false }).pipe(
+            Effect.forkScoped({ startImmediately: true }),
+          )
+          yield* Fiber.join(admitted)
+          yield* Effect.yieldNow
+          expect(foreground.pollUnsafe()).toBeUndefined()
+
           yield* Deferred.succeed(gate, undefined)
+          expect(yield* Fiber.join(foreground)).toMatchObject({
+            status: "completed",
+            output: { sessionID: child.id, status: "completed", output: "done" },
+            metadata: { sessionID: child.id, status: "completed" },
+          })
           yield* Fiber.join(notified).pipe(Effect.timeout("2 seconds"))
-          expect((yield* sessions.inbox(parent.id)).filter((item) => item.type === "synthetic")).toHaveLength(1)
+          const reports = (yield* sessions.inbox(parent.id)).filter((item) => item.type === "synthetic")
+          expect(reports).toHaveLength(1)
+          expect(reports[0]?.payload.text).toContain("\ndone\n")
         }),
       ),
     ),
@@ -819,7 +858,7 @@ describe("SubagentTool", () => {
                 type: "tool-call" as const,
                 id,
                 name: SubagentTool.name,
-                input: { agent, description: "follow up", prompt: "continue", sessionID },
+                input: { agent, description: "follow up", prompt: "continue", sessionID, background: false },
               },
             })
 
@@ -836,7 +875,13 @@ describe("SubagentTool", () => {
                 type: "tool-call",
                 id: "call-malformed-child-id",
                 name: SubagentTool.name,
-                input: { agent: "reviewer", description: "follow up", prompt: "continue", sessionID: "placeholder" },
+                input: {
+                  agent: "reviewer",
+                  description: "follow up",
+                  prompt: "continue",
+                  sessionID: "placeholder",
+                  background: false,
+                },
               },
             }),
           ).toMatchObject({
@@ -900,7 +945,7 @@ describe("SubagentTool", () => {
                 type: "tool-call" as const,
                 id,
                 name: SubagentTool.name,
-                input: { agent: "reviewer", description: "review", prompt: "review this", ...input },
+                input: { agent: "reviewer", description: "review", prompt: "review this", background: false, ...input },
               },
             })
 
@@ -978,7 +1023,7 @@ describe("SubagentTool", () => {
                 type: "tool-call",
                 id: "call-subagent-failure",
                 name: SubagentTool.name,
-                input: { agent: "reviewer", description: "fail review", prompt: "please fail" },
+                input: { agent: "reviewer", description: "fail review", prompt: "please fail", background: false },
               },
             }),
           ).toEqual({
@@ -993,7 +1038,7 @@ describe("SubagentTool", () => {
     ),
   )
 
-  it.live("notifies once when background work completes", () =>
+  it.live("returns a running handle by default and reports the final answer once", () =>
     Effect.acquireRelease(
       Effect.promise(() => tmpdir()),
       (dir) => Effect.promise(() => dir[Symbol.asyncDispose]()),
@@ -1021,19 +1066,24 @@ describe("SubagentTool", () => {
               type: "tool-call",
               id: "call-background-subagent",
               name: SubagentTool.name,
-              input: { agent: "reviewer", description: "background review", prompt: "review", background: true },
+              input: { agent: "reviewer", description: "background review", prompt: "review" },
             },
           })
           const childID = outputSessionID(settled.metadata)
-          expect(settled.metadata).toMatchObject({
-            status: "running",
+          expect(settled).toMatchObject({
+            status: "completed",
+            output: { sessionID: childID, status: "running" },
           })
-          expect(settled.metadata).toEqual({ sessionID: childID, status: "running" })
           expect(settled.content).toEqual([{ type: "text", text: expect.stringContaining(`sessionID: ${childID}`) }])
 
           const admission = Array.from(yield* Fiber.join(admitted))[0]
           expect(admission?.data.item.type).toBe("synthetic")
           if (admission?.data.item.type !== "synthetic") return yield* Effect.die("Expected synthetic inbox item")
+          expect(settled.metadata).toEqual({
+            sessionID: childID,
+            status: "running",
+            notificationID: admission.data.inboxID,
+          })
           expect(admission?.data.item.payload.text).toContain(`<subagent sessionID="${childID}" state="completed"`)
           expect(admission?.data.item.payload).toMatchObject({
             description: "background review",

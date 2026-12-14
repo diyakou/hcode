@@ -37,6 +37,7 @@ export type Outcome = Data.TaggedEnum<{
     readonly decision: SessionRunnerRetry.Decision
   }
   RecoverFull: {}
+  TrimMedia: { readonly classification: "media-limit" | "payload-too-large"; readonly detail: string }
   Compacted: {}
   OutputLimit: { readonly needsContinuation: boolean }
 }>
@@ -55,6 +56,7 @@ interface Input {
     retry: boolean,
   ) => Effect.Effect<{ readonly retry: false } | SessionRunnerRetry.Decision>
   readonly recoverContinuation: boolean
+  readonly recoverMedia?: boolean
   /** The runner owns compaction policy; the attempt invokes it only before durable output. */
   readonly recoverOverflow: Effect.Effect<boolean>
 }
@@ -62,6 +64,12 @@ interface Input {
 const TOOLS_INTERRUPTED = { type: "aborted", message: "Tool execution interrupted" } as const
 const STEP_INTERRUPTED = { type: "aborted", message: "Step interrupted" } as const
 const RESULT_MISSING = { type: "tool.result-missing", message: "Provider did not return a tool result" } as const
+
+function mediaFailure(failure: unknown) {
+  const reason = failure instanceof AIError ? failure.reason : undefined
+  const classification = reason?._tag === "InvalidRequest" ? reason.classification : undefined
+  return classification === "media-limit" || classification === "payload-too-large" ? classification : undefined
+}
 
 /** Captures Location-scoped dependencies without introducing another service or execution loop. */
 export const make = Effect.gen(function* () {
@@ -112,7 +120,7 @@ export const make = Effect.gen(function* () {
           if (!publisher.hasStarted()) yield* Fiber.join(pendingStartSnapshot)
           if (
             LLMEvent.is.providerError(event) &&
-            isContextOverflowFailure(event) &&
+            (isContextOverflowFailure(event) || event.classification === "media-limit" || event.classification === "payload-too-large") &&
             !publisher.record().outputStarted
           ) {
             overflowFailure = event
@@ -151,6 +159,15 @@ export const make = Effect.gen(function* () {
           !pendingStartSnapshot.pollUnsafe()
         )
           return yield* Effect.failCause(stream.cause)
+        const classification = overflowFailure?.classification ?? mediaFailure(streamFailure)
+        const media = classification === "media-limit" || classification === "payload-too-large"
+        const recoverable = !publisher.record().outputStarted && !streamInterrupted && !publisher.hasProviderError()
+        if (recoverable && media && input.recoverMedia) {
+          const detail = overflowFailure?.message ??
+            (streamFailure instanceof AIError ? `${streamFailure.reason.message}\n${streamFailure.reason.body ?? ""}` : "")
+          if (SessionModelRequest.trimMedia(input.prepared.request, classification, detail))
+            return Outcome.TrimMedia({ classification, detail })
+        }
         if (!overflowFailure && publisher.hasStarted()) yield* publisher.streamed()
         if (streamInterrupted) yield* interruptTools
         const joined = yield* restore(Fiber.awaitAll(toolRuns.map((run) => run.fiber))).pipe(Effect.exit)
@@ -159,8 +176,8 @@ export const make = Effect.gen(function* () {
 
         const overflow = overflowFailure ?? streamFailure
         if (
-          !publisher.record().outputStarted &&
-          isContextOverflowFailure(overflow) &&
+          recoverable &&
+          (isContextOverflowFailure(overflow) || media) &&
           (yield* restore(input.recoverOverflow))
         ) {
           yield* Effect.logWarning("provider rejected the request as too long; compacting", {
@@ -192,7 +209,7 @@ export const make = Effect.gen(function* () {
         )
           return Outcome.RecoverFull()
         const retry =
-          llmFailure && llmError && !isContextOverflowFailure(llmFailure)
+          llmFailure && llmError && !isContextOverflowFailure(llmFailure) && !mediaFailure(llmFailure)
             ? yield* restore(
                 input.retry(
                   llmFailure,

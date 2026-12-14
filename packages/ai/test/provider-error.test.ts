@@ -84,20 +84,38 @@ describe("provider error classification", () => {
     expect(messages.every(isContextOverflow)).toBe(true)
   })
 
-  test("classifies Anthropic request_too_large as recoverable overflow", () => {
+  test("classifies Anthropic request_too_large as a payload rejection", () => {
     expect(
       classifyProviderFailure({
         message: '{"error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}',
         status: 400,
       }),
-    ).toMatchObject({ _tag: "InvalidRequest", classification: "context-overflow" })
+    ).toMatchObject({ _tag: "InvalidRequest", classification: "payload-too-large" })
     expect(isContextOverflow("413 status code (no body)")).toBe(true)
+  })
+
+  test("recognizes gateway attachment counts while preserving conflicts and throttles", () => {
+    for (const message of ["Too many images", "At most 8 image(s) may be provided", "Too much media", "Attachment count exceeds limit"]) {
+      expect(classifyProviderFailure({ message, status: 400 })).toMatchObject({ classification: "media-limit" })
+    }
+    const data = { detail: { error: { code: "too_many_pdfs" } } }
+    expect(classifyProviderFailure({ message: "Bad Request", data, status: 422 })).toMatchObject({ classification: "media-limit" })
+    expect(classifyProviderFailure({ message: "Too many images", status: 429 })._tag).toBe("RateLimit")
+    for (const message of ["too many PDF pages", "too many image tokens", "conversation_revision_conflict: too many images"]) {
+      expect(classifyProviderFailure({ message, status: 400 })).not.toMatchObject({ classification: "media-limit" })
+    }
   })
 
   test("classifies generic request size failures separately from context overflow", () => {
     const failures = [
       classifyProviderFailure({ message: "request too large", status: 413 }),
       classifyProviderFailure({ message: "upstream request entity too large", status: 502 }),
+      classifyProviderFailure({ message: "decoded body exceeds 50331648 bytes", status: 400 }),
+      classifyProviderFailure({
+        message: "Request bodies must be at most 64 MiB. Please reduce the length of the messages.",
+        data: { detail: { code: "context_length_exceeded" } },
+        status: 413,
+      }),
     ]
 
     expect(failures).toEqual(

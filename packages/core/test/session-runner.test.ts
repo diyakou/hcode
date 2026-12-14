@@ -91,6 +91,7 @@ import { Expected } from "./lib/session-message"
 import { permissionLayer } from "./lib/permission"
 import { agentHost, modelHost, host, noProviders } from "./plugin/host"
 import { CodeModeInstructions } from "@opencode/core/codemode/instructions"
+import PROMPT_GPT from "../src/plugin/system-prompt/gpt.txt"
 
 const emptyCodeMode = `${CodeModeInstructions.render({ total: 0, shown: 0, namespaces: [] })}\n\n`
 type ToolBarrier = {
@@ -129,6 +130,7 @@ const testModel = (id: string, limit: ModelLimit = defaultModelLimit) => {
 }
 const model = testModel("fake-model")
 const defaultSystem = SessionSystemPrompt.make([])
+const executionGuidance = expect.stringContaining("# Execution discipline\n")
 const identity = (providerID: string, id: string) =>
   ["# Your Model", `- Name: ${id}`, `- Provider ID: ${providerID}`, `- Model ID: ${id}`].join("\n")
 const fakeIdentity = identity("fake", "fake-model")
@@ -1825,7 +1827,12 @@ describe("SessionRunnerLLM", () => {
     yield* s.session.prompt({ sessionID: forked.id, text: "Forked", resume: false })
     yield* s.session.resume(forked.id)
 
-    expect(s.requests.at(-1)?.system.map((part) => part.text)).toEqual([defaultSystem, fakeIdentity, "Latest context"])
+    expect(s.requests.at(-1)?.system.map((part) => part.text)).toEqual([
+      defaultSystem,
+      fakeIdentity,
+      "Latest context",
+      executionGuidance,
+    ])
     // Copied history keeps the frozen chronological update; no new update is emitted.
     expect(systemTexts(s.requests.at(-1)!)).toContain("Changed context")
     expect(systemTexts(s.requests.at(-1)!)).not.toContain("Latest context")
@@ -1888,7 +1895,12 @@ describe("SessionRunnerLLM", () => {
     yield* s.resume
 
     expect(s.requests).toHaveLength(1)
-    expect(s.requests[0]?.system.map((part) => part.text)).toEqual([defaultSystem, fakeIdentity, "Initial context"])
+    expect(s.requests[0]?.system.map((part) => part.text)).toEqual([
+      defaultSystem,
+      fakeIdentity,
+      "Initial context",
+      executionGuidance,
+    ])
     expect(messageRoles(s.requests[0])).toEqual(["user", "user"])
     // The projected row is authoritative: a missing row admits a fresh baseline
     // instead of rebuilding from durable events.
@@ -1924,8 +1936,8 @@ describe("SessionRunnerLLM", () => {
     expect(s.requests[0].messages).toHaveLength(1)
     expect(s.requests[1].messages.slice(0, 1)).toEqual([...s.requests[0].messages])
     expect(s.requests.map((request) => request.system.map((part) => part.text))).toEqual([
-      [defaultSystem, fakeIdentity, "Initial context"],
-      [defaultSystem, fakeIdentity, "Initial context"],
+      [defaultSystem, fakeIdentity, "Initial context", executionGuidance],
+      [defaultSystem, fakeIdentity, "Initial context", executionGuidance],
     ])
     expect(messageRoles(s.requests[1])).toEqual(["user", "system", "user"])
     expect(s.requests[1]?.messages.at(1)?.content).toEqual([Expected.text("Changed context")])
@@ -1961,7 +1973,7 @@ describe("SessionRunnerLLM", () => {
     yield* s.runPrompt("Second")
     const third = yield* s.runPrompt("Third")
     const before = s.requests.at(-1)?.system.map((part) => part.text)
-    expect(before).toEqual([defaultSystem, fakeIdentity, "Initial context"])
+    expect(before).toEqual([defaultSystem, fakeIdentity, "Initial context", executionGuidance])
 
     yield* s.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID, to: third.id })
     yield* s.runPrompt("Fourth")
@@ -1980,7 +1992,12 @@ describe("SessionRunnerLLM", () => {
     yield* s.bus.publish(SessionEvent.RevertEvent.Committed, { sessionID, to: second.id })
     yield* s.runPrompt("Fourth")
 
-    expect(s.requests.at(-1)?.system.map((part) => part.text)).toEqual([defaultSystem, fakeIdentity, "Latest context"])
+    expect(s.requests.at(-1)?.system.map((part) => part.text)).toEqual([
+      defaultSystem,
+      fakeIdentity,
+      "Latest context",
+      executionGuidance,
+    ])
   })
 
   scenario("uses the selected model family prompt when the agent does not override it", function* (s) {
@@ -1991,9 +2008,10 @@ describe("SessionRunnerLLM", () => {
     yield* s.resume
 
     expect(s.requests.at(-1)?.system.map((part) => part.text)).toEqual([
-      expect.stringContaining("# Delegation"),
+      SessionSystemPrompt.render(PROMPT_GPT, []),
       gptIdentity,
       "Initial context",
+      executionGuidance,
     ])
   })
 
@@ -2012,9 +2030,10 @@ describe("SessionRunnerLLM", () => {
     yield* s.resume
 
     expect(s.requests.at(-1)?.system.map((part) => part.text)).toEqual([
-      expect.stringContaining("# Delegation"),
+      SessionSystemPrompt.render(PROMPT_GPT, []),
       gptIdentity,
       "Initial context",
+      executionGuidance,
     ])
   })
 
@@ -2129,8 +2148,8 @@ describe("SessionRunnerLLM", () => {
     yield* s.runPrompt("Second")
 
     expect(s.requests.map((request) => request.system.map((part) => part.text))).toEqual([
-      [defaultSystem, fakeIdentity, "Build skills\n\nInitial context"],
-      [defaultSystem, fakeIdentity, "Build skills\n\nInitial context"],
+      [defaultSystem, fakeIdentity, "Build skills\n\nInitial context", executionGuidance],
+      [defaultSystem, fakeIdentity, "Build skills\n\nInitial context", executionGuidance],
     ])
     expect(systemTexts(s.requests[1])).toContainEqual(expect.stringContaining("Reviewer skills"))
   })
@@ -2152,7 +2171,7 @@ describe("SessionRunnerLLM", () => {
     yield* s.runPrompt("First")
 
     expect(s.requests.map((request) => request.system.map((part) => part.text))).toEqual([
-      [defaultSystem, fakeIdentity, "Build skills\n\nInitial context"],
+      [defaultSystem, fakeIdentity, "Build skills\n\nInitial context", executionGuidance],
     ])
   })
 
@@ -2171,7 +2190,7 @@ describe("SessionRunnerLLM", () => {
     yield* s.runPrompt("First")
     expect(s.requests.map((request) => request.model)).toEqual([model])
     expect(s.requests.map((request) => request.system.map((part) => part.text))).toEqual([
-      [defaultSystem, fakeIdentity, "Initial context"],
+      [defaultSystem, fakeIdentity, "Initial context", executionGuidance],
     ])
   })
 
@@ -2197,10 +2216,11 @@ describe("SessionRunnerLLM", () => {
       defaultSystem,
       fakeIdentity,
       ["Initial context", "", '<context key="deploy-target">', "production", "</context>"].join("\n"),
+      executionGuidance,
     ])
     // Each source stays keyed, so a provider can leave out what its own harness already supplies.
     // `testLLM` strips the empty Code Mode notice from the text only.
-    expect(s.requests[0]?.system.at(-1)?.metadata?.experimental).toEqual({
+    expect(s.requests[0]?.system[2]?.metadata?.experimental).toEqual({
       instructions: [
         expect.objectContaining({ key: "core/codemode" }),
         { key: "test/context", text: "Initial context" },
@@ -2292,9 +2312,9 @@ describe("SessionRunnerLLM", () => {
     yield* s.runPrompt("Third")
 
     expect(s.requests.map((request) => request.system.map((part) => part.text))).toEqual([
-      [defaultSystem, fakeIdentity, "Initial context"],
-      [defaultSystem, fakeIdentity, "Initial context"],
-      [defaultSystem, replacementIdentity, "Initial context"],
+      [defaultSystem, fakeIdentity, "Initial context", executionGuidance],
+      [defaultSystem, fakeIdentity, "Initial context", executionGuidance],
+      [defaultSystem, replacementIdentity, "Initial context", executionGuidance],
     ])
     expect(messageRoles(s.requests[1])).toEqual(["user", "system", "user"])
     expect(s.requests[2]?.messages.filter((message) => message.role === "system")).toHaveLength(2)
@@ -2356,9 +2376,9 @@ describe("SessionRunnerLLM", () => {
     yield* s.runPrompt("Third")
 
     expect(s.requests.map((request) => request.system.map((part) => part.text))).toEqual([
-      [defaultSystem, fakeIdentity, "Initial context"],
-      [defaultSystem, replacementIdentity, "Initial context"],
-      [defaultSystem, replacementIdentity, "Initial context"],
+      [defaultSystem, fakeIdentity, "Initial context", executionGuidance],
+      [defaultSystem, replacementIdentity, "Initial context", executionGuidance],
+      [defaultSystem, replacementIdentity, "Initial context", executionGuidance],
     ])
   })
 
@@ -2374,9 +2394,9 @@ describe("SessionRunnerLLM", () => {
     yield* s.runPrompt("Second")
 
     expect(s.requests.map((request) => request.system.map((part) => part.text))).toEqual([
-      [defaultSystem, fakeIdentity, "Initial context"],
-      [defaultSystem, fakeIdentity, "Initial context"],
-      [defaultSystem, fakeIdentity, "Initial context"],
+      [defaultSystem, fakeIdentity, "Initial context", executionGuidance],
+      [defaultSystem, fakeIdentity, "Initial context", executionGuidance],
+      [defaultSystem, fakeIdentity, "Initial context", executionGuidance],
     ])
     expect(messageRoles(s.requests[2])).toEqual(["user", "system", "user"])
     expect(s.requests[2]?.messages.at(1)?.content).toEqual([Expected.text("Replacement context")])
@@ -3592,6 +3612,116 @@ describe("SessionRunnerLLM", () => {
     )
   })
 
+  scenario("trims rejected inline media before compaction and preserves durable input", function* (s) {
+    let resolutions = 0
+    s.modelResolveHook = Effect.sync(() => {
+      resolutions++
+    })
+    const image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    yield* s.session.prompt({
+      sessionID,
+      text: "Compare the images",
+      files: Array.from({ length: 4 }, () => ({ uri: `data:image/png;base64,${image}` })),
+      resume: false,
+    })
+    yield* s.llm.push(
+      [
+        LLMEvent.stepStart({ index: 0 }),
+        LLMEvent.providerError({ message: "Too many images, max 2", classification: "media-limit" }),
+      ],
+      Stream.fail(payloadTooLarge()),
+      TestLLM.text("Recovered", "media-recovered"),
+    )
+    yield* s.resume
+    expect(
+      s.requests.map((request) =>
+        request.messages.flatMap((message) => message.content.filter((part) => part.type === "media")).length,
+      ),
+    ).toEqual([4, 2, 1])
+    expect(resolutions).toBe(3)
+    const history = yield* s.messages
+    expect(history.filter((message) => message.type === "assistant")).toHaveLength(1)
+    expect(history.some((message) => message.type === "compaction")).toBeFalse()
+    const files = history.find((message) => message.type === "user")?.files
+    expect(files).toHaveLength(4)
+    yield* replaySessionProjection(sessionID)
+    expect((yield* s.messages).find((message) => message.type === "user")?.files).toEqual(files)
+  })
+
+  scenario("limits media recovery to four trims across refreshed preparations", function* (s) {
+    const compaction = yield* SessionCompaction.Service
+    yield* compaction.transform((editor) => editor.configure({ auto: false }))
+    const image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    yield* s.session.prompt({
+      sessionID,
+      text: "Compare images",
+      files: Array.from({ length: 32 }, () => ({ uri: `data:image/png;base64,${image}` })),
+      resume: false,
+    })
+    yield* s.llm.push(...Array.from({ length: 5 }, () => Stream.fail(payloadTooLarge())), TestLLM.stop())
+    expect(yield* Effect.exit(s.resume)).toMatchObject({ _tag: "Failure" })
+    expect(s.requests.map((request) =>
+      request.messages.flatMap((message) => message.content.filter((part) => part.type === "media")).length,
+    )).toEqual([32, 16, 8, 4, 2])
+    expect((yield* s.messages).filter((message) => message.type === "assistant")).toMatchObject([{ finish: "error" }])
+  })
+
+  scenario("interrupts a reloaded media attempt without another retry or compaction", function* (s) {
+    const image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    yield* s.session.prompt({
+      sessionID,
+      text: "Describe the image",
+      files: [{ uri: `data:image/png;base64,${image}` }],
+      resume: false,
+    })
+    yield* s.llm.push(Stream.fail(payloadTooLarge()), Stream.fail(payloadTooLarge()))
+    const first = yield* s.llm.gate()
+    const run = yield* s.resume.pipe(Effect.forkChild)
+    yield* first.started
+    const retry = yield* s.llm.gate()
+    yield* first.release
+    yield* retry.started
+    yield* s.session.interrupt(sessionID)
+    const exit = yield* Fiber.await(run)
+    expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBeTrue()
+    expect(s.requests).toHaveLength(2)
+    expect((yield* s.messages).some((message) => message.type === "compaction")).toBeFalse()
+  })
+
+  scenario("does not retry a media rejection after assistant output starts", function* (s) {
+    const image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    yield* s.session.prompt({
+      sessionID,
+      text: "Describe this image",
+      files: [{ uri: `data:image/png;base64,${image}` }],
+      resume: false,
+    })
+    yield* s.llm.push(
+      TestLLM.failAfter(
+        payloadTooLarge(),
+        LLMEvent.textStart({ id: "partial-media" }),
+        LLMEvent.textDelta({ id: "partial-media", text: "Partial answer" }),
+      ),
+    )
+    expect(yield* Effect.exit(s.resume)).toMatchObject({ _tag: "Failure" })
+    expect(s.requests).toHaveLength(1)
+    expect((yield* s.messages).some((message) => message.type === "compaction")).toBeFalse()
+  })
+
+  scenario("falls back to one compaction when a payload rejection has no removable media", function* (s) {
+    yield* setupOverflowRecovery(s)
+    yield* s.llm.push(
+      Stream.fail(payloadTooLarge()),
+      TestLLM.text("## Objective\n- Recover payload", "payload-summary"),
+      Stream.fail(payloadTooLarge()),
+    )
+    yield* s.admit("Continue")
+    expect(yield* Effect.exit(s.resume)).toMatchObject({ _tag: "Failure" })
+    expect(s.requests).toHaveLength(3)
+    expect(userTexts(s.requests[2])[0]).toContain("Recover payload")
+    expect((yield* s.messages).filter((message) => message.type === "compaction")).toHaveLength(1)
+  })
+
   scenario("forces one compaction and retries after provider context overflow", function* (s) {
     yield* setupOverflowRecovery(s)
     yield* s.llm.push(
@@ -3668,6 +3798,7 @@ describe("SessionRunnerLLM", () => {
       defaultSystem,
       replacementIdentity,
       "Initial context",
+      executionGuidance,
     ])
     expect(systemTexts(s.requests[2])).toContain("Changed during compaction")
     expect(userTexts(s.requests[2])[0]).toContain("<summary>\n## Objective\n- Overflow summary\n</summary>")
@@ -3915,7 +4046,12 @@ describe("SessionRunnerLLM", () => {
     yield* s.runPrompt("Third")
 
     // Compaction already moved current values into the new epoch before the unavailable read.
-    expect(s.requests.at(-1)?.system.map((part) => part.text)).toEqual([defaultSystem, fakeIdentity, "Changed context"])
+    expect(s.requests.at(-1)?.system.map((part) => part.text)).toEqual([
+      defaultSystem,
+      fakeIdentity,
+      "Changed context",
+      executionGuidance,
+    ])
     expect(systemTexts(s.requests.at(-1)!)).not.toContain("Changed context")
   })
 
@@ -4051,8 +4187,8 @@ describe("SessionRunnerLLM", () => {
 
     expect(s.requests.map((request) => request.model)).toEqual([model, replacementModel])
     expect(s.requests.map((request) => request.system.map((part) => part.text))).toEqual([
-      [defaultSystem, fakeIdentity, "Initial context"],
-      [defaultSystem, replacementIdentity, "Initial context"],
+      [defaultSystem, fakeIdentity, "Initial context", executionGuidance],
+      [defaultSystem, replacementIdentity, "Initial context", executionGuidance],
     ])
     expect(systemTexts(s.requests[1])).toContain("Replacement context")
   })

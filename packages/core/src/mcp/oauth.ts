@@ -274,10 +274,12 @@ export const toTokens = (credential: Credential.OAuth): StoredOAuthTokens => {
 export const connectProvider = Effect.fnUntraced(function* (input: {
   readonly config: typeof ConfigMCP.Remote.Type
   readonly integrationID: Integration.ID
+  /** Pin the provider to the same selection used to identify a shared connection. */
+  readonly selection?: { readonly credential: Credential.Info | undefined }
 }) {
   const credentials = yield* Credential.Service
   const run = Effect.runPromiseWith(yield* Effect.context())
-  const found = (yield* credentials.list(input.integrationID)).at(-1)
+  const found = input.selection ? input.selection.credential : (yield* credentials.list(input.integrationID)).at(-1)
   if (!found || found.value.type !== "oauth") return provider({ config: input.config, store: memoryStore() })
   const id = found.id
   const methodID = found.value.methodID

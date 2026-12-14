@@ -106,11 +106,14 @@ describe("subagent observer lifetime", () => {
                 sessionID: child.id,
                 description: "Review fixture",
                 prompt: "Review the fixture",
-                background: true,
               },
             },
           })
-          expect(result.status).toBe("completed")
+          expect(result).toMatchObject({
+            status: "completed",
+            output: { sessionID: child.id, status: "running" },
+            metadata: { sessionID: child.id, status: "running" },
+          })
           yield* gate.started
           expect(yield* sessions.context(parent.id)).toEqual([])
           if (evict) {

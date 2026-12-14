@@ -1,5 +1,6 @@
 export * as McpClient from "./client.js"
 
+import { AsyncLocalStorage } from "node:async_hooks"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
 import {
@@ -132,6 +133,9 @@ export interface ElicitationHandler {
   }) => Effect.Effect<void>
 }
 
+type Caller = { readonly server: string; readonly elicitation: ElicitationHandler }
+const caller = new AsyncLocalStorage<Caller>()
+
 /** Handle over a connected MCP server that keeps the SDK `Client` out of the rest of core. */
 export interface Connection {
   /** True when the connection negotiated revision 2026-07-28 or later; false is the initialize handshake. */
@@ -153,12 +157,13 @@ export interface Connection {
     readonly name: string
     readonly args?: Record<string, unknown>
     readonly sessionID?: Session.ID
-  }) => Effect.Effect<CallToolResult, Error>
+  }, origin?: Caller) => Effect.Effect<CallToolResult, Error>
   readonly onClose: (callback: (reason: string) => void) => void
   readonly onSessionExpired: (callback: () => void) => void
   readonly onToolsChanged: (callback: () => void) => void
   readonly onPromptsChanged: (callback: () => void) => void
   readonly onResourcesChanged: (callback: () => void) => void
+  readonly onNotification: (callback: (method: string, params: unknown) => void) => void
 }
 
 /** An MCP server reached over a transport someone else already opened, such as a client socket. */
@@ -196,6 +201,13 @@ export const connect = Effect.fnUntraced(function* (
 
   // The SDK fails pending requests with a bare "Connection closed"; the transport error before it says why.
   let lastError: string | undefined
+  let closed: string | undefined
+  let onClose: ((reason: string) => void) | undefined
+  const close = (reason: string) => {
+    if (closed !== undefined) return
+    closed = reason
+    onClose?.(reason)
+  }
   const explain = (error: unknown) =>
     error instanceof SdkError && error.code === SdkErrorCode.ConnectionClosed && lastError
       ? `${describe(error)}: ${lastError}`
@@ -243,9 +255,11 @@ export const connect = Effect.fnUntraced(function* (
     }
     client.setRequestHandler("roots/list", () => ({ roots: [{ uri: pathToFileURL(directory).href }] }))
     if (elicitation) {
-      client.setRequestHandler("elicitation/create", (request, ctx) =>
-        runPromise(elicitation.create({ server, params: request.params, signal: ctx.mcpReq.signal })),
-      )
+      client.setRequestHandler("elicitation/create", (request, ctx) => {
+        const origin = client.getProtocolEra() === "modern" ? caller.getStore() : undefined
+        const handler = origin?.elicitation ?? elicitation
+        return runPromise(handler.create({ server: origin?.server ?? server, params: request.params, signal: ctx.mcpReq.signal }))
+      })
       client.setNotificationHandler("notifications/elicitation/complete", (notification) =>
         runPromise(elicitation.complete({ server, elicitationID: notification.params.elicitationId })),
       )
@@ -268,6 +282,10 @@ export const connect = Effect.fnUntraced(function* (
   const failure = (error: unknown) => {
     // A tool call that relists first can fail with the list's already mapped expiry.
     if (error instanceof SessionExpiredError) return error
+    if ((error instanceof SdkError && error.code === SdkErrorCode.ConnectionClosed) ||
+        (config.type === "remote" && isTransient(error) && !(error instanceof SdkHttpError && error.status === 429))) {
+      close(explain(error))
+    }
     if (!(error instanceof SdkHttpError) || session.transport?.sessionId === undefined) return new Error(explain(error))
     const expired =
       error.status === 404 ||
@@ -333,6 +351,7 @@ export const connect = Effect.fnUntraced(function* (
   }).pipe(Effect.exit)
   if (Exit.isSuccess(exit)) {
     const client = exit.value
+    client.onclose = () => close(lastError ? `Connection closed: ${lastError}` : "Connection closed")
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
         // Close only aborts streams; the legacy session lives on until the server expires it unless
@@ -463,10 +482,9 @@ export const connect = Effect.fnUntraced(function* (
         request("get MCP prompt", (signal) =>
           client.getPrompt({ name: input.name, arguments: input.args ?? {} }, { signal, timeout: execution }),
         ),
-      callTool: (input) => {
-        const call = Effect.tryPromise({
-          try: (signal) =>
-            client.callTool(
+      callTool: (input, origin) => {
+        const send = (signal: AbortSignal) =>
+          client.callTool(
               {
                 name: input.name,
                 arguments: input.args ?? {},
@@ -485,7 +503,9 @@ export const connect = Effect.fnUntraced(function* (
                   inputSchema: { type: "object" },
                 }) as CallToolRequestOptions["toolDefinition"],
               },
-            ),
+            )
+        const call = Effect.tryPromise({
+          try: (signal) => origin ? caller.run(origin, send, signal) : send(signal),
           catch: (error) => error,
         })
         // A modern server rejects headers mirrored from a stale definition before running the tool,
@@ -502,7 +522,8 @@ export const connect = Effect.fnUntraced(function* (
         )
       },
       onClose: (callback) => {
-        client.onclose = () => callback(lastError ? `Connection closed: ${lastError}` : "Connection closed")
+        onClose = callback
+        if (closed !== undefined) callback(closed)
       },
       onSessionExpired: (callback) => {
         session.expired = callback
@@ -515,6 +536,11 @@ export const connect = Effect.fnUntraced(function* (
       },
       onResourcesChanged: (callback) => {
         changed.resources = callback
+      },
+      onNotification: (callback) => {
+        client.fallbackNotificationHandler = async (notification) => {
+          callback(notification.method, notification.params)
+        }
       },
     }
     return connection

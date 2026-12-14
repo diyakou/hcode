@@ -38,9 +38,10 @@ import { ID } from "@opencode/schema/shell"
 import { ShellTool } from "@opencode/core/tool/plugin/shell"
 import { ToolOutput } from "@opencode/core/tool-output"
 import { Tool } from "@opencode/core/tool"
-import { tmpdir, tmpdirScoped } from "./fixture/tmpdir"
+import { tmpdir, tmpdirScoped, withTempDir } from "./fixture/tmpdir"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
+import { advance } from "./lib/clock"
 import { testEffect } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
 import { Expected } from "./lib/session-message"
@@ -1436,6 +1437,110 @@ describe("ShellTool", () => {
     { timeout: 15_000 },
   )
 
+  it.live("moves the original shell to the background on timeout and reports its output and exit once", () =>
+    withTempDir((tmp) => {
+      reset()
+      return withSession(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          const bus = yield* Bus.Service
+          const shell = yield* Shell.Service
+          const jobs = yield* Job.Service
+          const notices = yield* Queue.unbounded<unknown>()
+          yield* bus.subscribe(SessionEvent.InboxEnqueued).pipe(
+            Stream.filter((event) => event.data.sessionID === sessionID && event.data.item.type === "synthetic"),
+            Stream.runForEach((event) => Queue.offer(notices, event.data.item.payload)),
+            Effect.forkScoped({ startImmediately: true }),
+          )
+          const command = `${progressOverflowCommand(6, "release")}; exit 7`
+          const updates: Tool.Metadata[] = []
+          const result = yield* executeTool(registry, {
+            ...call({ command, timeout: 10 }, "call-auto-background"),
+            progress: (update) => Effect.sync(() => updates.push(update)),
+          })
+          const id = ID.make(String(result.metadata?.shellID))
+          const info = yield* shell.get(id)
+          expect(updates).toEqual([{ shellID: id }])
+          expect(info.pid).toBeGreaterThan(0)
+          expect(result.metadata).toMatchObject({ status: "running", shellID: id, truncated: false })
+          expect(result.metadata).not.toHaveProperty("timeout")
+          const text = result.content?.flatMap((item) => (item.type === "text" ? [item.text] : [])).join("\n")
+          expect(text).toContain(info.file)
+          expect(text).toContain("did not finish within 10 ms")
+          expect(yield* shell.list()).toEqual([info])
+          expect(yield* jobs.runningBackground).toEqual([{ kind: "shell", sessionID, shellID: id, command }])
+          expect(yield* jobs.pendingBackground).toMatchObject([{ id, status: "running" }])
+
+          yield* Effect.promise(() => Bun.write(path.join(tmp.path, "release"), ""))
+          expect(yield* shell.wait(id)).toMatchObject({ status: "exited", exit: 7, pid: info.pid })
+          const notice = yield* Queue.take(notices)
+          expect(notice).toMatchObject({
+            text: expect.stringMatching(/\r?\nxxxxxx\r?\n\r?\nExited with code 7\r?\n/),
+            metadata: { source: "shell", shellID: id, jobID: id, state: "completed", exit: 7 },
+          })
+          expect(yield* Queue.size(notices)).toBe(0)
+          expect(yield* jobs.runningBackground).toEqual([])
+        }),
+      )
+    }),
+  )
+
+  it.live("removes a foreground shell when interrupted during its initial progress update", () =>
+    withTempDir((tmp) => {
+      reset()
+      return withSession(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          const shell = yield* Shell.Service
+          const jobs = yield* Job.Service
+          const progress = yield* Deferred.make<ID>()
+          const running = yield* executeTool(registry, {
+            ...call({ command: idleCommand }, "call-interrupted-progress"),
+            progress: (update) =>
+              Deferred.succeed(progress, ID.make(String(update.shellID))).pipe(Effect.andThen(Effect.never)),
+          }).pipe(Effect.forkScoped({ startImmediately: true }))
+
+          const id = yield* Deferred.await(progress)
+          const info = yield* shell.get(id)
+          yield* Effect.ensuring(
+            Effect.gen(function* () {
+              expect(info.status).toBe("running")
+              expect(yield* jobs.get(id)).toBeUndefined()
+              yield* Fiber.interrupt(running)
+              expect(yield* shell.list()).toEqual([])
+              expect(yield* Effect.flip(shell.get(id))).toBeInstanceOf(Shell.NotFoundError)
+              expect(yield* jobs.get(id)).toBeUndefined()
+            }),
+            shell.remove(id).pipe(Effect.ignore),
+          )
+        }),
+      )
+    }),
+  )
+
+  it.effect("uses the default foreground wait for zero and keeps the promoted job cancellable", () =>
+    withTempDir((tmp) => {
+      reset()
+      return withSession(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          const jobs = yield* Job.Service
+          const shell = yield* Shell.Service
+          const running = yield* executeTool(registry, call({ command: idleCommand, timeout: 0 })).pipe(
+            Effect.forkScoped({ startImmediately: true }),
+          )
+          yield* advance(() => running.pollUnsafe() !== undefined)
+          const result = yield* Fiber.join(running)
+          expect(result.content?.[0]).toMatchObject({
+            text: expect.stringContaining(`did not finish within ${ShellTool.DEFAULT_TIMEOUT_MS} ms`),
+          })
+          const id = ID.make(String(result.metadata?.shellID))
+          expect((yield* shell.get(id)).status).toBe("running")
+          expect(yield* jobs.cancel(id)).toMatchObject({ id, status: "cancelled" })
+          expect(yield* shell.list()).toEqual([])
+          expect(yield* jobs.runningBackground).toEqual([])
+        }),
+      )
+    }),
+  )
+
   it.live("returns the shell id for a background command", () =>
     Effect.acquireUseRelease(
       Effect.promise(() => tmpdir()),
@@ -1703,7 +1808,7 @@ describe("ShellTool", () => {
             const scope = yield* Scope.Scope
             const waiting = yield* executeTool(
               registry,
-              call({ command: idleCommand, timeout: 50 }, "call-background-signal"),
+              call({ command: idleCommand }, "call-background-signal"),
             ).pipe(Effect.forkIn(scope, { startImmediately: true }))
 
             const backgroundWhenReady = (remaining = 1000): Effect.Effect<Job.Info[], Error> =>
@@ -1733,7 +1838,6 @@ describe("ShellTool", () => {
               type: "text",
               text: "You will be notified automatically when the command finishes. The notification will include the command's output. Unless the user explicitly asks otherwise, DO NOT poll for completion, even if you need the final result to continue. Repeatedly sleeping and reading or searching the output file is polling, not useful work. You may read the current output if it lets you do useful work now, but do not repeatedly check it while waiting for the command to finish. Keep working on anything that does not depend on the result. If you have nothing else to do, end your response; you will be resumed automatically when the command finishes.",
             })
-            yield* Effect.sleep(Duration.millis(100))
             expect((yield* shell.get(id)).status).toBe("running")
             expect((yield* shell.list()).map((info) => info.id)).toContain(id)
             yield* shell.remove(id)

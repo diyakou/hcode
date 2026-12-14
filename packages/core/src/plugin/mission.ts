@@ -220,10 +220,16 @@ export const Plugin = define({
     )
     yield* ctx.session.hook("prompt", (event) =>
       Effect.gen(function* () {
+        if (
+          event.metadata?.source === "goal" ||
+          event.metadata?.source === "houshiar-history" ||
+          event.metadata?.schedule !== undefined ||
+          event.metadata?.automation !== undefined
+        )
+          return
         const session = yield* ctx.session.get({ sessionID: event.sessionID })
         const existing = yield* read(event.sessionID)
         if (session.parentID !== undefined || existing) return
-        if (event.metadata?.source === "goal" || event.metadata?.schedule !== undefined) return
         const goal = yield* ctx.rpc(Goal.Definition).get({ sessionID: event.sessionID }).pipe(Effect.option)
         if (Option.isSome(goal) && goal.value?.status === "active") return
         const agent = yield* agents.resolve(session.agent)

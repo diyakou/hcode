@@ -352,6 +352,26 @@ describe("Composer submission", () => {
     expect(state.context.items()).toEqual([])
   })
 
+  test("sends without switching when the server reports the default variant sentinel", async () => {
+    const state = createMemoryComposerState({ prompt: "ship it" }).capture()
+    const calls: string[] = []
+    const admitted = Promise.withResolvers<void>()
+    const selected = controls()
+    selected.model.selection = { ...selection, variant: { ...selection.variant, current: () => undefined } }
+    const target = {
+      ...session({
+        calls,
+        current: () => ({ agent: "build", model: { providerID: "provider-1", id: "model-1", variant: "default" } }),
+        prompt: async () => admitted.resolve(),
+      }),
+      id: "session-default-variant",
+    }
+
+    await submitInput(active(state, target, () => selected)).submit(new Event("submit"))
+    await admitted.promise
+    expect(calls).toEqual(["admit", "send"])
+  })
+
   test.each(["", "Align these targets"])("hands off and admits uncommented notes with instruction %j", async (text) => {
     const draft = createMemoryComposerState({ prompt: text }).capture()
 

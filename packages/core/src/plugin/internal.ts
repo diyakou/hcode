@@ -60,6 +60,7 @@ import { Reference } from "../reference.js"
 import { WebSearch } from "../websearch.js"
 import { Ripgrep } from "../ripgrep.js"
 import { Schedule } from "../schedule.js"
+import { Automation } from "../automation.js"
 import { Session } from "../session.js"
 import { SessionCompaction } from "../session/compaction.js"
 import { SessionInstructions } from "../session/instructions.js"
@@ -83,6 +84,7 @@ import { ReadToolFileSystem } from "../tool/read-filesystem.js"
 import { ReadTool } from "../tool/plugin/read.js"
 import { ArtifactTools } from "../tool/plugin/artifact.js"
 import { ScheduleTools } from "../tool/plugin/schedule.js"
+import { AutomationTools } from "../tool/plugin/automation.js"
 import { ShellTool } from "../tool/plugin/shell.js"
 import { SkillTool } from "../tool/plugin/skill.js"
 import { SubagentTool } from "../tool/plugin/subagent.js"
@@ -152,6 +154,7 @@ const services = [
   WebSearch.Service,
   Ripgrep.Service,
   Schedule.Service,
+  Automation.Service,
   Session.Service,
   SessionCompaction.Service,
   SessionInstructions.Service,
@@ -209,6 +212,7 @@ export const requirements = LayerNode.group([
   WebSearch.node,
   Ripgrep.node,
   Schedule.node,
+  Automation.node,
   Session.node,
   SessionCompaction.node,
   SessionInstructions.node,
@@ -259,6 +263,7 @@ const pre = [
   ReadTool.Plugin,
   ArtifactTools.Plugin,
   ScheduleTools.Plugin,
+  AutomationTools.Plugin,
   ShellTool.Plugin,
   SkillTool.Plugin,
   SubagentTool.Plugin,

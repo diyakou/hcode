@@ -97,6 +97,65 @@ export async function runNonInteractivePrompt(input: Input) {
   let v1InvalidOutput = false
   let prePromotionError: { message: string; [key: string]: unknown } | undefined
   let finalizing = false
+  const pending = new Set<string>()
+  const cancelled = new Map<string, string>()
+  const received = new Set<string>()
+  const notices = new Map<string, string>()
+  const tracked = new Set<string>()
+  let deliveries = 0
+  let changed = Promise.withResolvers<void>()
+  let succeeded = false
+  const notify = () => {
+    changed.resolve()
+    changed = Promise.withResolvers<void>()
+  }
+  const track = (key: string, tool: SessionMessageAssistantTool) => {
+    if (tracked.has(key) || tool.state.status !== "completed") return
+    const metadata = tool.state.metadata
+    if (metadata?.status !== "running") return
+    // Explicit background shells can be long-lived servers. Only follow foreground handoffs.
+    const id =
+      tool.name === "subagent"
+        ? metadata.sessionID
+        : tool.name === "shell" && tool.state.input.background !== true
+          ? metadata.shellID
+          : undefined
+    if (typeof id !== "string" || !id) return
+    tracked.add(key)
+    const notificationID = metadata.notificationID
+    if (tool.name === "subagent" && typeof notificationID === "string" && notificationID) {
+      // Follow-ups can share one notification, even when it arrived before tool success.
+      const notification = `notification:${notificationID}`
+      if (tracked.has(notification)) return
+      tracked.add(notification)
+      cancelled.delete(notificationID)
+      if (received.has(notificationID)) deliveries++
+      else pending.add(notification)
+      return
+    }
+    const job = `${tool.name}:${id}`
+    // Legacy handles only identify the child or shell. Cancellations have no projected message.
+    const early = Array.from(cancelled).find(([, value]) => value === job)
+    if (!early) return void pending.add(job)
+    cancelled.delete(early[0])
+    deliveries++
+  }
+  const settle = (id: string, job: string | undefined, cancellation = false) => {
+    if (tracked.has(id)) return
+    received.add(id)
+    if (pending.delete(`notification:${id}`)) {
+      tracked.add(id)
+      deliveries++
+      return
+    }
+    if (!job) return
+    // A child can be reused. Match early deliveries in history order so a prior
+    // report cannot satisfy a later launch of the same child.
+    if (!pending.has(job) && !cancellation) return
+    tracked.add(id)
+    if (pending.delete(job)) deliveries++
+    else cancelled.set(id, job)
+  }
   let admission: AbortController | undefined
   let pendingStep: { timestamp: number; part: Record<string, unknown>; label: string } | undefined
 
@@ -185,6 +244,7 @@ export async function runNonInteractivePrompt(input: Input) {
       .catch(() => {})
     if (!input.auto && !continuing) {
       await input.client.session.interrupt({ sessionID: input.sessionID }).catch(() => {})
+      notify()
     }
   }
 
@@ -206,15 +266,17 @@ export async function runNonInteractivePrompt(input: Input) {
     }
     if (continuing) return
     formCancelled = true
+    notify()
     if (input.compatibility !== "v1") process.exitCode = 1
   }
 
   const consume = async () => {
     while (!controller.signal.aborted) {
       const next = await stream.next().catch((error) => {
-        if (!emittedError) throw error
+        if (!emittedError && !controller.signal.aborted) throw error
         return { done: true as const, value: undefined }
       })
+      if (controller.signal.aborted) return
       if (next.done) {
         if (emittedError) return
         throw new Error("Event stream disconnected during prompt execution")
@@ -239,6 +301,19 @@ export async function runNonInteractivePrompt(input: Input) {
       if (!("sessionID" in event.data) || event.data.sessionID !== input.sessionID) continue
       const time = toMillis("created" in event ? event.created : undefined)
 
+      if (event.type === "session.inbox.enqueued" && event.data.item.type === "synthetic") {
+        const job = reportKey(event.data.item.payload.metadata)
+        if (job) notices.set(event.data.inboxID, job)
+      }
+      if (event.type === "session.inbox.delivered" || event.type === "session.inbox.cancelled") {
+        const id = event.data.inboxID
+        const job = notices.get(id)
+        notices.delete(id)
+        if (promoted) settle(id, job, event.type === "session.inbox.cancelled")
+        if (id !== messageID) notify()
+        if (event.type === "session.inbox.cancelled" && succeeded && !pending.size && input.compatibility === "v1")
+          return
+      }
       if (event.type === "session.inbox.delivered") {
         if (event.data.inboxID === messageID) {
           promoted = true
@@ -265,6 +340,7 @@ export async function runNonInteractivePrompt(input: Input) {
       )
         return
       if (!promoted) continue
+      if (event.type === "session.execution.started") succeeded = false
       if (finalizing && !event.type.startsWith("session.execution.")) continue
 
       if (event.type === "session.step.started") {
@@ -432,6 +508,7 @@ export async function runNonInteractivePrompt(input: Input) {
         }
         tools.delete(key)
         renderedTools.add(key)
+        track(key, tool)
         if (!emit("tool_use", time, { part })) await input.renderTool(tool)
         continue
       }
@@ -546,7 +623,12 @@ export async function runNonInteractivePrompt(input: Input) {
         }
         return
       }
-      if (event.type === "session.execution.succeeded") return
+      if (event.type === "session.execution.succeeded") {
+        succeeded = true
+        notify()
+        if (interrupted || formCancelled || permissionRejected || emittedError || v1InvalidOutput) return
+        if (input.compatibility === "v1" && !pending.size) return
+      }
     }
   }
 
@@ -568,8 +650,7 @@ export async function runNonInteractivePrompt(input: Input) {
     }
   }
 
-  const reconcile = async () => {
-    const projected = await projectedMessages()
+  const reconcile = async (projected: Awaited<ReturnType<typeof projectedMessages>>) => {
     for (const message of projected.messages) {
       if (message.type !== "assistant") continue
       const timestamp = message.time.completed ?? message.time.created
@@ -709,6 +790,7 @@ export async function runNonInteractivePrompt(input: Input) {
   const interrupt = () => {
     if (interrupted) process.exit(130)
     interrupted = true
+    notify()
     process.exitCode = 130
     admission?.abort()
     void input.client.session.interrupt({ sessionID: input.sessionID }).catch(() => {})
@@ -786,23 +868,59 @@ export async function runNonInteractivePrompt(input: Input) {
         : []),
     ])
     if (input.compatibility === "v1") {
-      await completed
-      return
+      // Interrupting an idle parent produces no execution event between reports.
+      while (true) {
+        if (succeeded && (interrupted || permissionRejected || formCancelled)) return
+        if (await Promise.race([completed.then(() => true), changed.promise.then(() => false)])) return
+      }
     }
 
-    const waiting = input.client.experimental.session.wait({ sessionID: input.sessionID })
-    await Promise.race([waiting, completed.then(() => waiting)])
+    // A successful parent execution may be idle between a handoff and its report.
+    // Keep consuming permissions and events until the resumed execution also drains.
+    let stopped = false
+    const ended = completed.then(() => {
+      stopped = true
+    })
+    const wait = async () => {
+      while (true) {
+        const before = deliveries
+        const waiting = input.client.experimental.session.wait({ sessionID: input.sessionID })
+        await Promise.race([waiting, ended.then(() => waiting)])
+        const signal = changed.promise
+        const projected = await projectedMessages()
+        if (!projected.found || stopped || interrupted || permissionRejected || formCancelled || emittedError)
+          return projected
+        for (const message of projected.messages) {
+          if (message.type === "synthetic") {
+            settle(message.id, reportKey(message.metadata))
+            tracked.add(message.id)
+          }
+          if (message.type !== "assistant") continue
+          if (message.error) return projected
+          for (const part of message.content) {
+            if (part.type === "tool") track(toolKey(message.id, part.id), part)
+          }
+        }
+        // Delivery can race the idle response. Wait again before rendering the final snapshot.
+        if (before !== deliveries) continue
+        if (!pending.size) return projected
+        await Promise.race([signal, ended])
+        if (stopped || interrupted || formCancelled || emittedError) return projected
+      }
+    }
+    const snapshot = await wait()
     finalizing = true
-    const projected = await reconcile()
+    const projected = await reconcile(snapshot)
     if (
       !projected.responded &&
+      !succeeded &&
       !interrupted &&
       !permissionRejected &&
       !formCancelled &&
       !emittedError &&
       !prePromotionError
     ) {
-      await completed
+      while (!succeeded && !interrupted && !formCancelled && !stopped) await Promise.race([changed.promise, ended])
     }
     if (!projected.found && !interrupted && !permissionRejected && !formCancelled && !emittedError) {
       const error = prePromotionError ?? { type: "unknown", message: "Prompt was not promoted" }
@@ -816,6 +934,11 @@ export async function runNonInteractivePrompt(input: Input) {
     if (input.compatibility === "v1") await stream.return?.(undefined).catch(() => {})
     else void stream.return?.(undefined).catch(() => {})
   }
+}
+
+function reportKey(metadata: Record<string, JsonValue> | undefined) {
+  if (metadata?.source === "subagent" && typeof metadata.childID === "string") return `subagent:${metadata.childID}`
+  if (metadata?.source === "shell" && typeof metadata.shellID === "string") return `shell:${metadata.shellID}`
 }
 
 function sameLocation(left: LocationRef | undefined, right: LocationRef) {

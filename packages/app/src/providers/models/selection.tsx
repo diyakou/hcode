@@ -13,11 +13,13 @@ import { Persistence } from "@/runtime/persistence/schema"
 import { hasCustomAgent, resolveAgent } from "./agent"
 import { cycleModelVariant, getConfiguredAgentVariant, resolveModelVariant } from "./variant"
 import { useWorkspaceLocation } from "@/workspaces/location"
+import { pathKey } from "@/workspaces/path-key"
 import { useData } from "@/runtime/server/current"
 import { normalizeAgentList } from "@/runtime/server/global-sync/utils"
 import { useServerSDK } from "@/runtime/server/client"
 import { ScopedKey, type ServerScope } from "@/runtime/server/scope"
 import { useConfiguredModel } from "./configured"
+import { switched } from "./session-switch"
 
 const ModelKeySchema = Schema.Struct({
   providerID: Schema.String,
@@ -34,6 +36,7 @@ const ChoiceSchema = Schema.Struct({
 
 const StateSchema = Schema.Struct({
   ...ChoiceSchema.fields,
+  unsent: Persistence.optional(Schema.Boolean),
   agent: Persistence.optional(Schema.String),
   choices: Persistence.optional(Schema.Record(Schema.String, ChoiceSchema)),
 })
@@ -67,6 +70,9 @@ export const ModelSelectionSchema = Persistence.migrate(
 const WORKSPACE_KEY = "__workspace__"
 
 const handoff = new Map<string, State>()
+
+// An event can arrive while a different workspace owns the mounted composer.
+const invalidated = new Map<ScopedKey, Set<string>>()
 
 const handoffKey = (scope: ServerScope, dir: string, id: string) => ScopedKey.from(scope, dir, id)
 
@@ -372,6 +378,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         ...scope(),
         agent: agent.current()?.name,
         ...next,
+        unsent: true,
       } satisfies State
 
       const session = id()
@@ -396,6 +403,14 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
     )
 
     const pending = new Map<string, State>()
+    const superseded = new Map<string, State>()
+    const workspaceKey = ScopedKey.from(serverSDK.scope, pathKey(sdk().directory))
+
+    const defer = (key: ScopedKey, sessionID: string) => {
+      const ids = invalidated.get(key) ?? new Set<string>()
+      ids.add(sessionID)
+      invalidated.set(key, ids)
+    }
 
     const sameSelection = (a: State, b: State) =>
       a.agent === b.agent &&
@@ -403,31 +418,96 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       a.model?.modelID === b.model?.modelID &&
       (a.variant ?? "default") === (b.variant ?? "default")
 
-    const reconcile = (sessionID: string) => {
-      const expected = pending.get(sessionID)
-      const session = data.session.get(sessionID)
+    const release = (sessionID: string) => {
+      const key = handoffKey(serverSDK.scope, sdk().directory, sessionID)
+      handoff.delete(key)
 
-      if (!expected || !session?.model) return
+      if (savedReady.promise && !savedReady()) {
+        defer(workspaceKey, sessionID)
 
-      if (
-        !sameSelection(expected, {
-          agent: session.agent,
-          model: { providerID: session.model.providerID, modelID: session.model.id },
-          variant: session.model.variant,
-        })
-      )
         return
-      pending.delete(sessionID)
+      }
+
       const draft = saved.session[sessionID]
 
-      if (id() !== sessionID || !draft || !sameSelection(draft, expected)) return
-      setSaved("session", sessionID, { agent: undefined, model: undefined, variant: undefined })
+      if (!draft || draft.unsent || (!draft.agent && !draft.model)) return
+      setSaved("session", sessionID, { agent: undefined, model: undefined, variant: undefined, unsent: undefined })
     }
 
-    onCleanup(serverSDK.event.on("session.model.selected", (event) => reconcile(event.data.sessionID)))
-    onCleanup(serverSDK.event.on("session.agent.selected", (event) => reconcile(event.data.sessionID)))
+    createEffect(() => {
+      // Web storage hydrates synchronously. Only asynchronous stores need to wait for hydration.
+      if (savedReady.promise && !savedReady()) return
+      const ids = invalidated.get(workspaceKey)
+      invalidated.delete(workspaceKey)
+      ids?.forEach(release)
+    })
+
+    const reconcile = (
+      sessionID: string,
+      change?: { agent: string } | { model: { providerID: string; id: string; variant?: string } },
+      directory?: string,
+    ) => {
+      const expected = pending.get(sessionID)
+      const session = data.session.get(sessionID)
+      const location = directory ?? session?.location?.directory
+
+      if (change && location) {
+        const key = ScopedKey.from(serverSDK.scope, pathKey(location))
+
+        if (key !== workspaceKey) {
+          defer(key, sessionID)
+
+          return
+        }
+      }
+
+      const model = change && "model" in change ? change.model : session?.model
+      const actual = {
+        agent: change && "agent" in change ? change.agent : session?.agent,
+        model: model && { providerID: model.providerID, modelID: model.id },
+        variant: model?.variant,
+      }
+
+      if (expected && sameSelection(expected, actual)) {
+        pending.delete(sessionID)
+        superseded.delete(sessionID)
+
+        if (id() === sessionID) release(sessionID)
+        else superseded.set(sessionID, expected)
+
+        return
+      }
+
+      if (!change) return
+      // Agent and model acknowledgments can arrive separately, including after a newer send.
+      const matches = (target: State | undefined) =>
+        target &&
+        ("agent" in change ? target.agent === change.agent : sameSelection(target, { ...actual, agent: target.agent }))
+
+      if (matches(expected) || matches(superseded.get(sessionID))) return
+      pending.delete(sessionID)
+      superseded.delete(sessionID)
+      release(sessionID)
+    }
+
+    onCleanup(
+      serverSDK.event.on("session.model.selected", (event) => {
+        switched.delete(event.data.sessionID)
+        reconcile(event.data.sessionID, { model: event.data.model }, event.location?.directory)
+      }),
+    )
+    onCleanup(
+      serverSDK.event.on("session.agent.selected", (event) => {
+        switched.delete(event.data.sessionID)
+        reconcile(event.data.sessionID, { agent: event.data.agent }, event.location?.directory)
+      }),
+    )
     onCleanup(
       serverSDK.event.on("session.deleted", (event) => {
+        switched.delete(event.data.sessionID)
+        superseded.delete(event.data.sessionID)
+        invalidated.get(workspaceKey)?.delete(event.data.sessionID)
+        handoff.delete(handoffKey(serverSDK.scope, sdk().directory, event.data.sessionID))
         pending.delete(event.data.sessionID)
         setSaved("session", event.data.sessionID, undefined)
       }),
@@ -442,11 +522,21 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       favorite: { list: favorite, toggle: models.favorite.toggle },
       list: models.list,
       trackSessionCommit(sessionID: string, selection: { agent: string; model: ModelKey; variant?: string }) {
+        const previous = pending.get(sessionID)
+
+        if (previous) superseded.set(sessionID, previous)
+        const draft = saved.session[sessionID]
+
+        if (draft && sameSelection(draft, selection)) setSaved("session", sessionID, { ...draft, unsent: undefined })
         pending.set(sessionID, selection)
         reconcile(sessionID)
 
         return () => {
-          if (pending.get(sessionID) === selection) pending.delete(sessionID)
+          if (pending.get(sessionID) !== selection) return
+          pending.delete(sessionID)
+          const current = saved.session[sessionID]
+
+          if (current && sameSelection(current, selection)) setSaved("session", sessionID, { ...current, unsent: true })
         }
       },
       cycle(direction: 1 | -1) {
@@ -561,7 +651,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
               variant: selection.variant,
             })
               ? { choices: next.choices }
-              : next
+              : { ...next, unsent: undefined }
 
           const key = handoffKey(serverSDK.scope, dir, session)
           handoff.set(key, committed)

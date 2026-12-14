@@ -1,5 +1,5 @@
 import { expect } from "bun:test"
-import { ai, LanguageModel, LLMEvent } from "@opencode/ai/effect"
+import { ai, LanguageModel, LLMEvent, Media, Message } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
@@ -31,6 +31,44 @@ const it = testEffect(
     ]),
     TestLLM.testLayer(),
   ),
+)
+
+it.effect("returns a media recovery decision after exactly one stream", () =>
+  Effect.gen(function* () {
+    const llm = yield* TestLLM.Test
+    const steps = yield* SessionStep.make.pipe(
+      Effect.provide(Layer.mock(Snapshot.Service)({ capture: () => Effect.succeed(undefined) })),
+    )
+    const model = SessionRunnerModel.resolved(OpenAIChat.route.model({ id: "vision", provider: "test" }), {
+      capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
+      limit: { context: 100_000, output: 1_000 },
+      cost: [],
+    })
+    const detail = "Too many images, max 1"
+    yield* llm.push([LLMEvent.providerError({ message: detail, classification: "media-limit" })], TestLLM.stop())
+    const result = yield* steps.attempt({
+      isLocationClosed: () => false,
+      sessionID: Session.ID.create(),
+      assistantMessageID: SessionMessage.ID.create(),
+      agent: Agent.defaultID,
+      model,
+      prepared: {
+        request: ai.request({
+          model: model.model,
+          messages: [Message.user([Message.media(Media.base64("AAAA", "image/png")), Message.media(Media.base64("BBBB", "image/png"))])],
+        }),
+        options: {},
+        retry: () => Effect.void,
+        executeTool: () => Effect.die("unexpected tool execution"),
+      },
+      retry: () => Effect.die("unexpected generic retry"),
+      recoverContinuation: true,
+      recoverMedia: true,
+      recoverOverflow: Effect.die("unexpected compaction"),
+    })
+    expect(result).toEqual(SessionStep.Outcome.TrimMedia({ classification: "media-limit", detail }))
+    expect(yield* llm.requests()).toHaveLength(1)
+  }),
 )
 
 for (const fixture of [

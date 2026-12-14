@@ -2,6 +2,15 @@ import { describe, expect, test } from "bun:test"
 import { Schema } from "effect"
 import { Mcp } from "../src/mcp.js"
 
+test("remote MCP configuration preserves an explicit pool opt-out and omits an unset preference", () => {
+  const remote = { type: "remote", url: "https://example.com/mcp" } as const
+  const decode = Schema.decodeUnknownSync(Mcp.ServerConfig)
+  const encode = Schema.encodeSync(Mcp.ServerConfig)
+  expect(encode(decode({ ...remote, pool: false }))).toEqual({ ...remote, pool: false })
+  expect(encode(new Mcp.RemoteConfig({ ...remote, pool: undefined }))).toStrictEqual(remote)
+  expect(() => decode({ ...remote, pool: "false" })).toThrow()
+})
+
 describe("Mcp resources", () => {
   test("decodes resource catalogs and omits absent metadata", () => {
     const value = Schema.decodeUnknownSync(Mcp.ResourceCatalog)({

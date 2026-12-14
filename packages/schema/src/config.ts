@@ -55,6 +55,9 @@ export class Info extends Schema.Class<Info>("Config.Info")({
   timezone: Schema.String.pipe(optional).annotate({
     description: "IANA time zone for schedules, e.g. America/Los_Angeles. Defaults to the server's local zone",
   }),
+  automations: Schema.Boolean.pipe(optional).annotate({
+    description: "Enable automations in this location. Defaults to true. MCP event triggers also require experimental.mcp_events.",
+  }),
   permissions: Permission.Ruleset.pipe(optional).annotate({
     description: "Ordered tool permission rules applied to agent tool use",
   }),

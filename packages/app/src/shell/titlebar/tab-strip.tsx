@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createResource, For, onCleanup, onMount, Show } from "solid-js"
+import { createEffect, createMemo, createResource, createSelector, For, onCleanup, onMount, Show } from "solid-js"
 import { createResizeObserver } from "@solid-primitives/resize-observer"
 import { createStore } from "solid-js/store"
 import { DragDropProvider, PointerSensor } from "@dnd-kit/solid"
@@ -8,9 +8,8 @@ import { RestrictToHorizontalAxis, RestrictToVerticalAxis } from "@dnd-kit/abstr
 import { RestrictToElement } from "@dnd-kit/dom/modifiers"
 import { arrayMove } from "@/runtime/array-move"
 import { tabHref, tabKey, type SessionTab, type Tab } from "@/shell/tabs/tabs"
-import { ServerConnection } from "@/runtime/server/registry"
 import { DraftTabItem, TabNavItem } from "@/shell/titlebar/tab-nav"
-import { useGlobal, useServerCtx, type ServerCtx } from "@/runtime/server/runtime"
+import { useGlobal, type ServerCtx } from "@/runtime/server/runtime"
 import { useLanguage } from "@/runtime/i18n/language"
 import { useCommand } from "@/shell/commands/command"
 import { useTabs } from "@/shell/tabs/tabs"
@@ -18,7 +17,7 @@ import { useSessionTabAvatarState } from "@/shell/layout/project-avatar-state"
 import { createTabComposerState } from "@/composer/persistence"
 import { base64Encode } from "@opencode/util/encode"
 import { showToast } from "@/shell/notifications/toast"
-import { adjacentTabKey, mergeVisibleTabOrder } from "./tab-order"
+import { adjacentTabKey, createTabStripOrder, mergeVisibleTabOrder } from "./tab-order"
 import { Button } from "@opencode/ui/button"
 import { useDialog } from "@opencode/ui/context/dialog"
 import { Dialog, DialogFooter, DialogHeader, DialogTitleGroup } from "@opencode/ui/dialog"
@@ -105,7 +104,7 @@ function SessionTabSlot(props: {
 
 function SessionTabEntry(props: {
   tab: SessionTab
-  currentTab?: Tab
+  blocked: boolean
   id: string
   index: number
   active: boolean
@@ -120,7 +119,7 @@ function SessionTabEntry(props: {
   const language = useLanguage()
   const dialog = useDialog()
   const sdk = createMemo(() => props.serverCtx?.sdk ?? null)
-  const pending = createMemo(() => tabs.pendingSession(props.tab.server, props.tab.sessionId))
+  const pending = createMemo(() => tabs.pendingSessionByKey(props.id))
   const cachedSession = createMemo(() => props.serverCtx?.data.session.get(props.tab.sessionId))
   const persisted = createMemo(() => tabs.info[props.id])
 
@@ -147,7 +146,13 @@ function SessionTabEntry(props: {
         .catch(() => undefined),
   )
 
-  const session = createMemo(() => (pending() ? undefined : (cachedSession() ?? loadedSession())))
+  const session = createMemo(() => {
+    if (pending()) return
+    const cached = cachedSession()
+
+    if (cached) return cached
+    if (loadedSession.state === "ready") return loadedSession.latest
+  })
   const missingSession = createMemo(() => !pending() && !!props.serverCtx && !loadedSession.loading && !session())
   const visible = createMemo(() => !!pending() || !!session() || missingSession() || !!persisted()?.title)
 
@@ -235,20 +240,7 @@ function SessionTabEntry(props: {
     )
       return
 
-    const current = props.currentTab
-
-    if (current?.type === "session" && current.server === props.tab.server && current.sessionId !== id) {
-      const active = ctx.data.session.get(current.sessionId)
-
-      if (
-        !active ||
-        ctx.data.location.agent.list(active.location) === undefined ||
-        ctx.data.location.provider.list(active.location) === undefined ||
-        ctx.data.location.model.list(active.location) === undefined ||
-        ctx.data.location.skill.list(active.location) === undefined
-      )
-        return
-    }
+    if (props.blocked) return
 
     const running = [id, ...ctx.data.session.family(id)].some(
       (sessionID) => ctx.data.session.status(sessionID) === "running",
@@ -412,13 +404,31 @@ export function TitlebarTabStrip(props: {
   })
   const [visibility, setVisibility] = createStore<Record<string, boolean>>({})
   const [unread, setUnread] = createStore<Record<string, boolean>>({})
-  const visibleTabs = createMemo(() => props.tabs.filter((tab) => tab.type === "draft" || visibility[tabKey(tab)]))
-  const visibleTabIds = () => visibleTabs().map(tabKey)
+  const order = createTabStripOrder(() => props.tabs, tabKey, (tab, key) => tab.type === "draft" || !!visibility[key])
+  const active = createSelector(() => props.currentTab)
+  const blocked = createSelector(() => {
+    const current = props.currentTab
+
+    if (current?.type !== "session") return
+    const ctx = global.serverCtx(current.server)
+
+    if (!ctx) return
+    const session = ctx.data.session.get(current.sessionId)
+
+    if (
+      !session ||
+      ctx.data.location.agent.list(session.location) === undefined ||
+      ctx.data.location.provider.list(session.location) === undefined ||
+      ctx.data.location.model.list(session.location) === undefined ||
+      ctx.data.location.skill.list(session.location) === undefined
+    )
+      return current.server
+  })
 
   // Tells the closed sidebar's toggle whether any row here shows its unread dot, which the current tab never does.
   createEffect(() => {
     if (!vertical()) return
-    setSidebarUnread(props.tabs.some((tab) => tab !== props.currentTab && !!unread[tabKey(tab)]))
+    setSidebarUnread(order.rows().some((row) => row.tab !== props.currentTab && !!unread[row.key]))
     onCleanup(() => setSidebarUnread(false))
   })
 
@@ -472,22 +482,22 @@ export function TitlebarTabStrip(props: {
   const tabRefs = new Map<string, () => HTMLDivElement | undefined>()
 
   command.register("titlebar-tab-numbers", () =>
-    visibleTabs()
+    order.visibleTabs()
       .slice(0, 9)
-      .map((tab, index) => ({
+      .map((row, index) => ({
         id: `tab.${index + 1}`,
         category: "tab",
         title: "",
         keybind: `mod+${index + 1}`,
         hidden: true,
-        onSelect: () => props.onNavigate(tab, tabRefs.get(tabKey(tab))?.()),
+        onSelect: () => props.onNavigate(row.tab, tabRefs.get(row.key)?.()),
       })),
   )
 
   function selectAdjacentTab(offset: -1 | 1, include?: (key: string) => boolean) {
     const current = props.currentTab
-    const key = adjacentTabKey(visibleTabIds(), current ? tabKey(current) : undefined, offset, include)
-    const next = props.tabs.find((tab) => tabKey(tab) === key)
+    const key = adjacentTabKey(order.visibleTabIds(), current ? tabKey(current) : undefined, offset, include)
+    const next = key && order.byKey().get(key)
 
     if (next) props.onNavigate(next)
   }
@@ -543,7 +553,7 @@ export function TitlebarTabStrip(props: {
             const source = event.operation.source
 
             if (!source) return
-            const tab = props.tabs.find((item) => tabKey(item) === source.id.toString())
+            const tab = order.byKey().get(source.id.toString())
 
             if (!tab) return
 
@@ -552,7 +562,7 @@ export function TitlebarTabStrip(props: {
             props.onNavigate(tab, tabEl ?? undefined)
           }}
           onDragEnd={(event) => {
-            const current = visibleTabIds()
+            const current = order.visibleTabIds()
             const source = event.operation.source
 
             if (event.canceled || !isSortable(source)) return
@@ -562,7 +572,7 @@ export function TitlebarTabStrip(props: {
             if (initialIndex !== index) {
               props.onReorder(
                 mergeVisibleTabOrder(
-                  props.tabs.map(tabKey),
+                  order.rows().map((row) => row.key),
                   current,
                   arrayMove(current, source.initialIndex, source.index),
                 ),
@@ -577,31 +587,28 @@ export function TitlebarTabStrip(props: {
             classList={{ "flex-row items-center": !vertical(), "flex-col items-stretch": vertical() }}
             ref={listRef}
           >
-            <For each={props.tabs}>
-              {(tab) => {
-                const id = tabKey(tab)
+            <For each={order.rows()}>
+              {(row) => {
+                const tab = row.tab
+                const id = row.key
                 let ref!: HTMLDivElement
-                const visibleIndex = () => visibleTabs().findIndex((item) => tabKey(item) === id)
+                const visibleIndex = createMemo(() => order.positions().get(id) ?? -1)
                 const element = () => ref
                 tabRefs.set(id, element)
                 onCleanup(() => {
                   if (tabRefs.get(id) === element) tabRefs.delete(id)
                 })
 
-                const serverCtx = useServerCtx(() => {
-                  if (tab.type !== "session") return
-
-                  return global.servers.list().find((item) => ServerConnection.key(item) === tab.server)
-                })
-
                 if (tab.type === "session") {
+                  const serverCtx = createMemo(() => global.serverCtx(tab.server))
+
                   return (
                     <SessionTabEntry
                       tab={tab}
-                      currentTab={props.currentTab}
+                      blocked={blocked(tab.server)}
                       id={id}
                       index={visibleIndex()}
-                      active={props.currentTab === tab}
+                      active={active(tab)}
                       orientation={vertical() ? "vertical" : "horizontal"}
                       serverCtx={serverCtx()}
                       onVisibleChange={(visible) => setVisibility(id, visible)}
@@ -620,7 +627,7 @@ export function TitlebarTabStrip(props: {
                     tab={tab}
                     id={id}
                     index={visibleIndex()}
-                    active={props.currentTab === tab}
+                    active={active(tab)}
                     orientation={vertical() ? "vertical" : "horizontal"}
                     title={language.t("session.tab.session")}
                     onNavigate={(element) => {

@@ -55,7 +55,7 @@ async function installSessionSwitchProbe(
             return current && current !== initial ? [name] : []
           })
 
-          const review = reviewPanel
+          const review = reviewPanel?.getAttribute("aria-hidden") === "false"
             ? {
                 fileHost: !!reviewFile,
                 fileHostReplaced: !!initialReviewFile && !!reviewFile && reviewFile !== initialReviewFile,
@@ -72,7 +72,10 @@ async function installSessionSwitchProbe(
           )
 
           if (root) {
-            const view = root.getBoundingClientRect()
+            // The composer covers the scroll padding below the visible timeline.
+            const box = root.getBoundingClientRect()
+            const inset = Number.parseFloat(getComputedStyle(root).scrollPaddingBottom) || 0
+            const view = { top: box.top, bottom: box.bottom - inset, left: box.left, right: box.right }
 
             const inViewport = (element: HTMLElement) => {
               if (!element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false
@@ -263,10 +266,13 @@ export async function waitForStableTimeline(page: Page, lastID: string) {
                       return
                     }
 
-                    const view = root.getBoundingClientRect()
+                    const box = root.getBoundingClientRect()
+                    const inset = Number.parseFloat(getComputedStyle(root).scrollPaddingBottom) || 0
+                    const view = { top: box.top, bottom: box.bottom - inset }
 
                     const last = [...root.querySelectorAll<HTMLElement>("[data-message-id]")].some((element) => {
                       if (element.dataset.messageId !== lastID) return false
+                      if (!element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false
                       const rect = element.getBoundingClientRect()
 
                       return rect.bottom > view.top && rect.top < view.bottom

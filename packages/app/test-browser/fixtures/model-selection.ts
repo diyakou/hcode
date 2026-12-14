@@ -5,6 +5,7 @@ import { createStore } from "solid-js/store"
 import type { Agent } from "@/runtime/server/types"
 import type { ModelKey } from "@/providers/models/selection"
 import { ServerScope } from "@/runtime/server/scope"
+import { Houshiar } from "@opencode/schema/houshiar"
 
 // Bun does not compile Solid JSX. Compile the real context provider with the
 // same presets as Vite, along with every TSX module it loads, instead of
@@ -30,7 +31,7 @@ Bun.plugin({
 
 type Commit = { agent?: string; model?: { providerID: string; id: string; variant?: string } }
 
-type Event = { data: { sessionID: string } }
+type Event = { location?: { directory: string }; data: { sessionID: string } & Commit }
 
 type ConfigModel = string | { providerID: string; model: string; variant?: string }
 
@@ -180,8 +181,9 @@ function fixture(input: { session?: Commit; agents?: Agent[]; config?: ConfigMod
         },
       },
     },
-    emit(type: string, sessionID = "ses_a") {
-      events.get(type)?.forEach((handler) => handler({ data: { sessionID } }))
+    emit(type: string, sessionID = "ses_a", directory = result.directory) {
+      const data = { sessionID, ...state.sessions[sessionID] }
+      events.get(type)?.forEach((handler) => handler({ location: { directory }, data }))
     },
     configLoads,
     mount(draft = false) {
@@ -279,6 +281,27 @@ test("new-session drafts remember each agent's model and hand off inactive choic
   f.set("route", "id", "ses_a")
   local.agent.set("build")
   expect(local.model.current()?.id).toBe("c")
+})
+
+test("a new draft prefers advertised Houshiar Auto over recents and keeps an explicit pick", () => {
+  const f = fixture()
+  f.set("route", "id", undefined)
+  f.setPreferences("recent", [key("b")])
+  const { composer } = f.mount(true)
+
+  if (!composer) throw new Error("missing draft composer")
+  expect(composer.key()).toEqual(key("b"))
+  f.set("providers", [...f.state.providers, { ...f.state.providers[0], id: Houshiar.id }])
+  f.set("models", [
+    ...f.state.models,
+    { ...f.state.models[0], providerID: Houshiar.id, id: Houshiar.autoModel, modelID: Houshiar.autoModel },
+  ])
+  expect(composer.key()).toEqual({ providerID: Houshiar.id, modelID: Houshiar.autoModel })
+  composer.set(key("c"))
+  f.set("sessions", "ses_a", durable("a", "high", "plan"))
+  f.emit("session.agent.selected")
+  f.emit("session.model.selected")
+  expect(composer.current()?.id).toBe("c")
 })
 
 test("session model picks snapshot the variant rather than following another session's preferences", () => {
@@ -492,6 +515,49 @@ test("cancelling a failed commit retains the draft and does not cancel a newer c
   f.emit("session.model.selected")
   f.set("sessions", "ses_a", durable("c", "high"))
   expect(selection(local)).toEqual({ agent: "build", model: "c", variant: "high" })
+})
+
+test("a remote switch supersedes an off-screen acknowledgment and follows later agent changes", () => {
+  const f = fixture({ session: durable("a") })
+  const { local } = f.mount()
+  local.model.set(key("b"))
+  local.model.trackSessionCommit("ses_a", { agent: "build", model: key("b") })
+  f.set("route", "id", "ses_b")
+  f.set("sessions", "ses_a", durable("b", "default"))
+  f.emit("session.model.selected")
+  f.set("sessions", "ses_a", durable("c", "high"))
+  f.emit("session.model.selected")
+  f.set("route", "id", "ses_a")
+  expect(selection(local)).toEqual({ agent: "build", model: "c", variant: "high" })
+  f.set("sessions", "ses_a", durable("c", "high", "plan"))
+  f.emit("session.agent.selected")
+  expect(selection(local)).toEqual({ agent: "plan", model: "c", variant: "high" })
+})
+
+test("returning to a workspace releases a historical pick superseded while away", () => {
+  const first = fixture()
+  const mounted = first.mount()
+  mounted.local.session.restore({ sessionID: "ses_a", agent: "build", model: key("a") })
+  mounted.dispose()
+  const other = fixture({ session: durable("b", "low", "plan") })
+  const second = other.mount()
+  other.emit("session.model.selected", "ses_a", first.directory)
+  second.dispose()
+  first.set("sessions", "ses_a", durable("b", "low", "plan"))
+  expect(selection(first.mount().local)).toEqual({ agent: "plan", model: "b", variant: "low" })
+})
+
+test("remote model and agent changes preserve an unsent local choice after remount", () => {
+  const f = fixture({ session: durable("a") })
+  const first = f.mount()
+  first.local.model.set(key("b"))
+  first.local.model.variant.set("low")
+  first.dispose()
+  const { local } = f.mount()
+  f.set("sessions", "ses_a", durable("c", "high", "plan"))
+  f.emit("session.agent.selected")
+  f.emit("session.model.selected")
+  expect(selection(local)).toEqual({ agent: "build", model: "b", variant: "low" })
 })
 
 test.each([1, -1] as const)("cycles %p from outside recents to the correct end and wraps", (direction) => {

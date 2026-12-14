@@ -67,6 +67,7 @@ import { PermissionProvider } from "./context/permission"
 import { DialogModel } from "./component/dialog-model"
 import { useConnected } from "./component/use-connected"
 import { DialogMcp } from "./component/dialog-mcp"
+import { DialogAutomation } from "./component/dialog-automation"
 import { DialogUsage } from "./component/usage"
 import { DialogStatus } from "./component/dialog-status"
 import { DialogConfig } from "./component/dialog-config"
@@ -985,6 +986,13 @@ function App() {
         run: () => {
           dialog.replace(() => <DialogUsage />)
         },
+      },
+      {
+        name: "automation.list",
+        title: "Manage automations",
+        category: "Agent",
+        slash: { name: "automation" },
+        run: () => dialog.replace(() => <DialogAutomation />),
       },
       {
         name: "mcp.list",

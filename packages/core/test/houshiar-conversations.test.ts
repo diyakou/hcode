@@ -88,7 +88,7 @@ const it = testEffect(PluginTestLayer)
       const messages = yield* sessions.context(session.id)
       expect(messages.map((message) => message.type)).toEqual(["user", "assistant", "assistant"])
       const user = messages.find((message) => message.type === "user")
-      expect(user?.text).toBe("shared question")
+      expect(user).toMatchObject({ text: "shared question", metadata: { source: "houshiar-history" } })
       expect(user?.files?.[0]?.data).toBe(png)
       const assistant = messages.find((message) => message.type === "assistant")
       expect(assistant?.type === "assistant" && assistant.content).toMatchObject([

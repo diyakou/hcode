@@ -1614,16 +1614,11 @@ test.describe("compaction", () => {
     await expect(page.locator('[data-component="session-working"]')).toBeVisible()
   })
 
-  test("shows an automatic compaction as one quiet divider with background compaction on", async ({ page }) => {
-    const config = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/config")
-
+  test("shows an automatic compaction as one quiet divider by default", async ({ page }) => {
     const timeline = await setupTimeline(page, {
       sessionMessages: [user, completed],
       sessionStatus: { [sessionID]: { type: "busy" } },
-      configEntries: [{ type: "document", info: { experimental: { background_compaction: true } } }],
     })
-
-    await config
 
     await timeline.send(compactionStarted({ sessionID, reason: "auto" }))
     await timeline.send(compactionDelta({ sessionID, text: "Partial automatic summary." }))
@@ -1640,6 +1635,32 @@ test.describe("compaction", () => {
     await divider.click()
     await expect(compaction).toContainText("Automatic details.")
   })
+
+  for (const scenario of [
+    { name: "legacy opt-out", documents: [{ experimental: { background_compaction: false } }] },
+    {
+      name: "explicit opt-out overrides legacy settings",
+      documents: [
+        { compaction: { background: true } },
+        { compaction: { background: false } },
+        { experimental: { background_compaction: true } },
+      ],
+    },
+  ]) {
+    test(`streams the automatic summary with ${scenario.name}`, async ({ page }) => {
+      const timeline = await setupTimeline(page, {
+        sessionMessages: [user, completed],
+        sessionStatus: { [sessionID]: { type: "busy" } },
+        configEntries: scenario.documents.map((info) => ({ type: "document", info })),
+      })
+      await timeline.send(compactionStarted({ sessionID, reason: "auto" }))
+      await timeline.send(compactionDelta({ sessionID, text: "Visible automatic summary." }))
+      const compaction = page.locator('[data-component="session-compaction-message"]')
+      await expect(compaction).toContainText("Visible automatic summary.")
+      await expect(compaction.getByRole("status")).toBeVisible()
+      await expect(compaction.locator('[data-slot="session-compaction-divider"]')).toHaveCount(0)
+    })
+  }
 
   const outcomes = {
     failed: {
@@ -1688,11 +1709,13 @@ test.describe("compaction", () => {
         await timeline.send(compactionDelta({ sessionID, text: outcome.partial }))
         await expect(compactions).toHaveCount(index + 1)
         const compaction = compactions.nth(index)
-        await expect(compaction).toContainText(outcome.partial)
+        if (outcome.reason === "manual") await expect(compaction).toContainText(outcome.partial)
+        if (outcome.reason === "auto") {
+          await expect(compaction.getByRole("button", { name: "Compacting", exact: true })).toHaveAttribute("aria-busy", "true")
+          await expect(compaction).not.toContainText(outcome.partial)
+        }
 
         if (name === "interrupted") {
-          await expect(compaction.getByRole("status").getByLabel("Compacting", { exact: true })).toBeVisible()
-
           const request = page.waitForRequest(
             (request) =>
               request.method() === "POST" && new URL(request.url()).pathname === `/api/session/${sessionID}/interrupt`,

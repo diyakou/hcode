@@ -2,6 +2,7 @@ import { expect } from "bun:test"
 import { Deferred, Effect, Fiber, Layer, Schema, Stream } from "effect"
 import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { HoushiarMemory } from "@opencode/core/houshiar-memory"
+import { SessionModelRequest } from "@opencode/core/session/model-request"
 import { Houshiar } from "@opencode/schema/houshiar"
 import { Session } from "@opencode/core/session"
 import { Location } from "@opencode/core/location"
@@ -382,7 +383,14 @@ it.effect("keeps tool results in the same conversation without replaying the use
     yield* h.memory
       .middleware(session.id)(yield* h.request([{ role: "user", content: "inspect" }]), h.handler)
       .pipe(Effect.flatMap((response) => response.text))
-    const serverMessages = h.remotes.get("remote_1")!.messages
+    const remote = h.remotes.get("remote_1")!
+    const assistant = {
+      role: "assistant",
+      content: "",
+      tool_calls: [{ id: "call_1", type: "function", function: { name: "read", arguments: "{}" } }],
+    }
+    const serverMessages = [remote.messages[0], assistant]
+    h.remotes.set(remote.id, { ...remote, messages: serverMessages })
     const result = { role: "tool", tool_call_id: "call_1", content: "file contents" }
     yield* h.memory
       .middleware(session.id)(
@@ -399,15 +407,17 @@ it.effect("keeps tool results in the same conversation without replaying the use
       )
       .pipe(Effect.flatMap((response) => response.text))
     expect(h.calls[1]?.body.messages).toEqual([...serverMessages, result])
-    const updatedServerMessages = h.remotes.get("remote_1")!.messages
+    const updatedServerMessages = [...serverMessages, result, { ...assistant, tool_calls: [{ ...assistant.tool_calls[0], id: "call_2" }] }]
+    h.remotes.set(remote.id, { ...remote, revision: 2, messages: updatedServerMessages })
+    const second = { ...result, tool_call_id: "call_2" }
     yield* h.admit(session.id, "steer one")
     yield* h.admit(session.id, "steer two")
     yield* h.memory
       .middleware(session.id)(
         yield* h.request([
           { role: "user", content: "inspect" },
-          { role: "assistant", content: "tool request" },
-          result,
+          ...updatedServerMessages.slice(1),
+          second,
           { role: "user", content: "steer one" },
           { role: "user", content: "steer two" },
         ]),
@@ -416,10 +426,119 @@ it.effect("keeps tool results in the same conversation without replaying the use
       .pipe(Effect.flatMap((response) => response.text))
     expect(h.calls[2]?.body.messages).toEqual([
       ...updatedServerMessages,
-      result,
+      second,
       { role: "user", content: "steer one" },
       { role: "user", content: "steer two" },
     ])
+  }),
+)
+
+it.effect("checks the rebuilt delta after refreshing the revision on media recovery", () =>
+  Effect.gen(function* () {
+    const h = yield* harness
+    const session = yield* h.create()
+    yield* h.admit(session.id, "first")
+    yield* h.memory.middleware(session.id)(yield* h.request([{ role: "user", content: "first" }]), h.handler)
+      .pipe(Effect.flatMap((response) => response.text))
+    yield* h.admit(session.id, "next")
+    const payloads = SessionModelRequest.mediaPayloads()
+    const sent: string[] = []
+    const send = (old: string, text: string) => Effect.gen(function* () {
+      const response = yield* payloads.wrap(h.memory.middleware(session.id))(
+        yield* h.request([{ role: "user", content: old }, { role: "assistant", content: "answer" }, { role: "user", content: text }]),
+        (request) => {
+          sent.push(request.headers["x-memory-revision"]!)
+          return Effect.succeed(HttpClientResponse.fromWeb(request, new Response("too large", { status: 413 })))
+        },
+      )
+      yield* response.text
+      expect(response.status).toBe(413)
+      payloads.reject()
+    })
+    yield* send("original image", "next")
+    const remote = h.remotes.get("remote_1")!
+    h.remotes.set(remote.id, { ...remote, revision: 2 })
+    yield* send("omitted image", "next")
+    expect(sent).toEqual(["1"])
+    yield* send("omitted image", "changed delta")
+    expect(sent).toEqual(["1", "2"])
+    expect(h.apiCalls.filter((call) => call.startsWith("GET "))).toHaveLength(4)
+  }),
+)
+
+for (const protocol of ["anthropic", "openai"] as const) {
+  it.effect(`rejects stale ${protocol} tool results after a revision conflict`, () =>
+    Effect.gen(function* () {
+      const h = yield* harness
+      const session = yield* h.create()
+      yield* h.admit(session.id, "inspect")
+      const user = { role: "user", content: "inspect" }
+      yield* h.memory.middleware(session.id)(yield* h.request([user], protocol), h.handler)
+        .pipe(Effect.flatMap((response) => response.text))
+      const assistant = (id: string): Record<string, Schema.Json> => protocol === "anthropic"
+        ? { role: "assistant", content: [{ type: "tool_use", id, name: "read", input: {} }] }
+        : { role: "assistant", tool_calls: [{ id, type: "function", function: { name: "read", arguments: "{}" } }] }
+      const result: Record<string, Schema.Json> = protocol === "anthropic"
+        ? { role: "user", content: [{ type: "tool_result", tool_use_id: "a", content: "done" }, { type: "text", text: "continue" }] }
+        : { role: "tool", tool_call_id: "a", content: "done" }
+      const remote = h.remotes.get("remote_1")!
+      h.remotes.set(remote.id, { ...remote, messages: [user, assistant("a")] })
+      let sends = 0
+      const response = yield* h.memory.middleware(session.id)(
+        yield* h.request([user, assistant("a"), result], protocol),
+        (request) => {
+          sends++
+          h.remotes.set(remote.id, { ...remote, revision: 2, messages: [user, assistant("b")] })
+          return Effect.succeed(HttpClientResponse.fromWeb(request,
+            Response.json({ code: "conversation_revision_conflict" }, { status: 409 }),
+          ))
+        },
+      )
+      expect(response.status).toBe(409)
+      yield* response.text
+      expect(sends).toBe(1)
+      expect(h.apiCalls.filter((call) => call.startsWith("GET "))).toHaveLength(3)
+    }),
+  )
+}
+
+it.effect("remembers both the rejected delta and its conflict rebuild across media attempts", () =>
+  Effect.gen(function* () {
+    const h = yield* harness
+    const session = yield* h.create()
+    yield* h.admit(session.id, "first")
+    yield* h.memory
+      .middleware(session.id)(yield* h.request([{ role: "user", content: "first" }]), h.handler)
+      .pipe(Effect.flatMap((response) => response.text))
+    yield* h.admit(session.id, "next")
+    const payloads = SessionModelRequest.mediaPayloads()
+    const sent: string[] = []
+    for (const old of ["original", "trimmed"]) {
+      const response = yield* payloads.wrap(h.memory.middleware(session.id))(
+        yield* h.request([
+          { role: "user", content: old },
+          { role: "assistant", content: "answer" },
+          { role: "user", content: "next" },
+        ]),
+        (request) => {
+          sent.push(request.headers["x-memory-revision"]!)
+          const remote = h.remotes.get("remote_1")!
+          h.remotes.set(remote.id, { ...remote, revision: 2 })
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              sent.length === 1
+                ? Response.json({ code: "conversation_revision_conflict" }, { status: 409 })
+                : new Response("too large", { status: 413 }),
+            ),
+          )
+        },
+      )
+      yield* response.text
+      expect(response.status).toBe(413)
+      payloads.reject()
+    }
+    expect(sent).toEqual(["1", "2"])
   }),
 )
 

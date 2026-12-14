@@ -123,19 +123,19 @@ export const layer = Layer.effect(
             const systems = body.messages.filter((message) => message.role === "system" || message.role === "developer")
             const samePrompt = prompt !== undefined && previous?.promptID === prompt.id
             const assistantBoundary = messages.findLastIndex((message) => message.role === "assistant") + 1
-            const userBoundary = Math.max(
-              0,
-              messages.findLastIndex((message) => message.role === "user" && !toolResults(message)),
-            )
+            const userBoundary = messages.findLastIndex((message) => message.role === "user" && !toolResults(message))
             // Preserve tool results and batches of steers immediately before the new user message.
-            const boundary = samePrompt ? assistantBoundary : Math.min(userBoundary, assistantBoundary)
-            const delta = snapshot.messages.length > 0 ? messages.slice(Math.max(0, boundary)) : messages
+            const boundary = samePrompt || userBoundary < 0 ? assistantBoundary : Math.min(userBoundary, assistantBoundary)
+            const tail = messages.slice(assistantBoundary)
+            const continuation = tail.some((message) => message.role === "tool" || toolResults(message))
+            const pending = continuation ? tail : messages.slice(boundary)
+            const delta = snapshot.messages.length > 0 ? pending : messages
             if (delta.length === 0)
               return yield* new SyncError({ message: "No new messages to send to this conversation" })
-            const send = (history: typeof Houshiar.ConversationHistory.Type, rebuilt: boolean) =>
+            const send = (history: typeof Houshiar.ConversationHistory.Type, outgoing: readonly (typeof Message.Type)[]) =>
               HttpClientRequest.bodyJson({
                 ...Struct.omit(body, ["conversation_id"]),
-                messages: [...systems, ...(rebuilt ? history.messages : []), ...delta],
+                messages: [...systems, ...outgoing],
                 conversation_id: history.id,
                 memory_enabled: true,
               })(
@@ -149,8 +149,10 @@ export const layer = Layer.effect(
               ).pipe(Effect.flatMap(handler))
             // Tool continuations must anchor to the backend's own assistant message. Its tool-call
             // blocks and reasoning metadata can differ from the transcript reconstructed locally.
-            const continuation = delta.some((message) => message.role === "tool" || toolResults(message))
-            const initial = yield* send(snapshot, continuation)
+            const outgoing = continuation && snapshot.messages.length ? [...snapshot.messages, ...pending] : delta
+            if (continuation && !paired(outgoing))
+              return yield* new SyncError({ message: "Pending tool results do not match the conversation's tool calls." })
+            const initial = yield* send(snapshot, outgoing)
             const rejected = initial.status === 409 ? yield* initial.text : undefined
             const unchanged =
               rejected === undefined
@@ -166,13 +168,15 @@ export const layer = Layer.effect(
             const response =
               code === "conversation_history_conflict" || code === "conversation_revision_conflict"
                 ? yield* HoushiarGateway.conversation(http, authorization, identity.id).pipe(
-                    Effect.flatMap((fresh) =>
-                      fresh.revision === snapshot.revision &&
-                      (fresh.messages.length === 0 ||
-                        (continuation && JSON.stringify(fresh.messages) === JSON.stringify(snapshot.messages)))
-                        ? Effect.succeed(unchanged)
-                        : send(fresh, true),
-                    ),
+                    Effect.flatMap((fresh) => {
+                      if (fresh.id !== identity.id || fresh.protocol !== protocol) return Effect.succeed(unchanged)
+                      if (continuation && snapshot.messages.length && !fresh.messages.length) return Effect.succeed(unchanged)
+                      const rebuilt = fresh.messages.length ? [...fresh.messages, ...pending] : messages
+                      if (!pending.length || (continuation && !paired(rebuilt))) return Effect.succeed(unchanged)
+                      // A revision change alone cannot make an identical rejected body useful.
+                      if (JSON.stringify(rebuilt) === JSON.stringify(outgoing)) return Effect.succeed(unchanged)
+                      return send(fresh, rebuilt)
+                    }),
                   )
                 : unchanged
             const stream = response.stream.pipe(
@@ -239,11 +243,47 @@ function syncMessage(error: unknown) {
   return "Unable to synchronize Houshiar conversation history"
 }
 
+function paired(messages: readonly (typeof Message.Type)[]) {
+  const index = messages.findLastIndex((message) => message.role === "assistant")
+  if (index < 0) return false
+  const assistant = messages[index]
+  const calls = Array.isArray(assistant.tool_calls)
+    ? assistant.tool_calls
+    : Array.isArray(assistant.content)
+      ? assistant.content.filter((block) => block && typeof block === "object" && !Array.isArray(block) && block.type === "tool_use")
+      : []
+  const ids = new Set<string>()
+  for (const call of calls) {
+    if (!call || typeof call !== "object" || Array.isArray(call) || typeof call.id !== "string" || ids.has(call.id))
+      return false
+    ids.add(call.id)
+  }
+  if (!ids.size) return false
+  for (const message of messages.slice(index + 1)) {
+    if (message.role === "tool") {
+      if (typeof message.tool_call_id !== "string" || !ids.delete(message.tool_call_id)) return false
+      continue
+    }
+    if (!Array.isArray(message.content)) {
+      if (ids.size) return false
+      continue
+    }
+    for (const block of message.content) {
+      if (!block || typeof block !== "object" || Array.isArray(block) || block.type !== "tool_result") {
+        if (ids.size) return false
+        continue
+      }
+      if (typeof block.tool_use_id !== "string" || !ids.delete(block.tool_use_id)) return false
+    }
+  }
+  return ids.size === 0
+}
+
 function toolResults(message: typeof Message.Type) {
   return (
     Array.isArray(message.content) &&
     message.content.length > 0 &&
-    message.content.every(
+    message.content.some(
       (block) => block !== null && typeof block === "object" && !Array.isArray(block) && block.type === "tool_result",
     )
   )

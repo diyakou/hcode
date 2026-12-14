@@ -41,6 +41,43 @@ const transport = SessionModelTransport.Service.of({
 })
 
 describe("SessionModelRequest HTTP hooks", () => {
+  it.effect("blocks a rejected body when a hook rewrites different inputs to the same payload", () =>
+    Effect.gen(function* () {
+      const hooks = yield* PluginHooks.Service
+      let body = '{"messages":["original"]}'
+      yield* hooks.register("session", "http.request", (event) =>
+        Effect.sync(() => {
+          event.request = new Request(event.request.url, { method: "POST", body })
+        }),
+      )
+      const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
+      const payloads = SessionModelRequest.mediaPayloads()
+      let sends = 0
+      const send = (input: string) => Effect.gen(function* () {
+        const prepared = yield* requests.primary({ session, agent: Agent.ID.make("build"), model, system: [], messages: [] })
+        const request = HttpClientRequest.post("https://example.test/v1/chat/completions").pipe(
+          HttpClientRequest.bodyText(input, "application/json"),
+        )
+        const response = yield* payloads.wrap(prepared.options.http)(request, (sent) => {
+          sends++
+          return Effect.succeed(HttpClientResponse.fromWeb(sent, new Response("rejected", { status: 413 })))
+        })
+        yield* response.text
+        expect(response.status).toBe(413)
+        payloads.reject()
+      })
+      yield* send('{"images":4}')
+      yield* send('{"images":2}')
+      expect(sends).toBe(1)
+      body = '{"messages":["reduced"]}'
+      yield* send('{"images":1}')
+      expect(sends).toBe(2)
+      body = '{"messages":["original"]}'
+      yield* send('{"images":0}')
+      expect(sends).toBe(2)
+    }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+  )
+
   it.effect("tags every Session request kind on http.request and http.response", () =>
     Effect.gen(function* () {
       const hooks = yield* PluginHooks.Service

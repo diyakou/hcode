@@ -15,6 +15,9 @@ export type Percent = typeof Percent.Type
 
 export class Info extends Schema.Class<Info>("Config.Compaction")({
   auto: Schema.Boolean.pipe(optional),
+  background: Schema.Boolean.pipe(optional).annotate({
+    description: "Prepare summaries before automatic compaction by default. Unused summaries still consume tokens.",
+  }),
   keep: Keep.pipe(optional),
   buffer: Schema.Union([Percent, NonNegativeInt]).pipe(optional).annotate({
     description:

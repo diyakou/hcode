@@ -12,7 +12,8 @@ import {
   Message,
   SystemPart,
 } from "@opencode/ai/effect"
-import type { StreamOptions } from "@opencode/ai/route"
+import type { HttpMiddleware, StreamOptions } from "@opencode/ai/route"
+import { createHash } from "node:crypto"
 import type {
   SessionCompaction,
   SessionContext,
@@ -29,6 +30,7 @@ import { HttpClientRequest, HttpClientResponse } from "effect/http"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { App } from "../app.js"
 import { Instructions } from "../instructions/index.js"
+import { Pdf } from "../pdf.js"
 import { Permission } from "../permission.js"
 import { PluginHooks } from "../plugin/hooks.js"
 import { QuestionTool } from "../tool/plugin/question.js"
@@ -165,6 +167,7 @@ const XAI_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp"])
 const unsupportedMedia = (
   mime: string,
   name: string | undefined,
+  data: () => Uint8Array | undefined,
   capabilities: Model.Capabilities,
   provider: string | undefined,
 ) => {
@@ -175,8 +178,11 @@ const unsupportedMedia = (
     : provider === "xai" && modality === "image" && !XAI_IMAGE_MIMES.has(mime.toLowerCase())
       ? mime
       : undefined
-  if (!unsupported) return
-  return `ERROR: Cannot read ${name ? `"${name}"` : modality} (this model does not support ${unsupported} input). Inform the user.`
+  if (unsupported)
+    return `ERROR: Cannot read ${name ? `"${name}"` : modality} (this model does not support ${unsupported} input). Inform the user.`
+  const bytes = modality === "pdf" ? data() : undefined
+  if (bytes && Pdf.needsPassword(bytes))
+    return `ERROR: Cannot read ${name ? `"${name}"` : "the PDF"} (the PDF is password protected). Ask the user for a copy without a password.`
 }
 
 // The inline budget counts base64 characters, which are ASCII, so a string's length is its size without scanning it.
@@ -190,19 +196,41 @@ const mediaBytes = (media: Media.Asset) => {
 /** Replaces media with the returned text; messages without replacements are returned unchanged. */
 const replaceMedia = (
   messages: LLMRequest["messages"],
-  replace: (media: { mime: string; name: string | undefined; bytes: () => number }) => string | undefined,
+  replace: (media: {
+    mime: string
+    name: string | undefined
+    bytes: number
+    data: () => Uint8Array | undefined
+  }) => string | undefined,
 ) =>
   messages.map((message) => {
     const content = message.content.map((part) => {
       if (part.type === "media") {
-        const text = replace({ mime: part.media.mediaType, name: part.filename, bytes: () => mediaBytes(part.media) })
+        const source = part.media.source
+        const text = replace({
+          mime: part.media.mediaType.split(";", 1)[0].trim().toLowerCase(),
+          name: part.filename,
+          bytes: mediaBytes(part.media),
+          data: () =>
+            source.type === "bytes"
+              ? source.data
+              : source.type === "base64"
+                ? Buffer.from(source.data, "base64")
+                : undefined,
+        })
         return text === undefined ? part : Message.text(text)
       }
       if (part.type !== "tool-result" || part.result.type !== "content") return part
       const result = part.result
       const value = result.value.map((item): Content => {
         if (item.type !== "file") return item
-        const text = replace({ mime: item.mime, name: item.name, bytes: () => item.uri.length })
+        const inline = /^data:[^,]*;base64,/i.test(item.uri)
+        const text = replace({
+          mime: item.mime.split(";", 1)[0].trim().toLowerCase(),
+          name: item.name,
+          bytes: inline ? item.uri.length : 0,
+          data: () => inline ? Buffer.from(item.uri.slice(item.uri.indexOf(",") + 1), "base64") : undefined,
+        })
         return text === undefined ? item : { type: "text", text }
       })
       return value.every((item, index) => item === result.value[index])
@@ -218,19 +246,85 @@ export const unsupportedParts = (
   messages: LLMRequest["messages"],
   capabilities: Model.Capabilities,
   provider?: string,
-) => replaceMedia(messages, (media) => unsupportedMedia(media.mime, media.name, capabilities, provider))
+) => replaceMedia(messages, (media) => unsupportedMedia(media.mime, media.name, media.data, capabilities, provider))
+
+/** Track rejected wire bodies for one logical step, after hooks and any history reconstruction. */
+export function mediaPayloads() {
+  const rejected = new Set<string>()
+  const current = new Set<string>()
+  const wrap = (middleware: StreamOptions["http"]): HttpMiddleware => (request, handler) => {
+    current.clear()
+    const send: Parameters<HttpMiddleware>[1] = (sent) => {
+      if (sent.method !== "POST" || sent.body._tag !== "Uint8Array") return handler(sent)
+      const digest = createHash("sha256").update(sent.url).update("\0").update(sent.body.body).digest("hex")
+      if (!rejected.has(digest) && !current.has(digest)) {
+        current.add(digest)
+        return handler(sent)
+      }
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          sent,
+          Response.json(
+            { error: { type: "invalid_request_error", message: "Media recovery produced an unchanged request." } },
+            { status: 413 },
+          ),
+        ),
+      )
+    }
+    return middleware ? middleware(request, send) : send(request)
+  }
+  return {
+    wrap,
+    reject() {
+      for (const digest of current) rejected.add(digest)
+      current.clear()
+    },
+  }
+}
+
+/** Work only on the prepared projection. Remote references and tool call/result envelopes stay intact. */
+export function trimMedia(request: LLMRequest, classification: "media-limit" | "payload-too-large", detail: string) {
+  const count = classification === "media-limit"
+  const kinds = ["image", "pdf", "audio", "video"].filter((kind) =>
+    new RegExp(`\\b${kind}s?\\b|too_many_${kind}s`, "i").test(detail),
+  )
+  if (/\bdocuments?\b|too_many_documents/i.test(detail)) kinds.push("pdf")
+  const matches = (mime: string, bytes: number) => {
+    const kind = mimeToModality(mime)
+    return bytes > 0 && kind !== undefined && (!count || !kinds.length || kinds.includes(kind))
+  }
+  const sizes: number[] = []
+  replaceMedia(request.messages, (media) => {
+    if (matches(media.mime, media.bytes)) sizes.push(media.bytes)
+    return undefined
+  })
+  if (!sizes.length) return
+  const cap = /(?:\bat most |\bmax(?:imum)?(?: allowed)?(?: of| is)?[: (]+|>|\blimit (?:of |\())\s*(\d+)\b/i.exec(detail)
+  const keep = cap && Number(cap[1]) < sizes.length ? Number(cap[1]) : Math.floor(sizes.length / 2)
+  if (count && sizes.length === 1 && cap?.[1] !== "0") return
+  let cut = count ? sizes.length - keep : 0
+  if (!count) {
+    let remaining = sizes.reduce((sum, bytes) => sum + bytes, 0)
+    const target = Math.floor(remaining / 2)
+    while (remaining > target && cut < sizes.length) remaining -= sizes[cut++]
+    if (sizes.length > 1) cut = Math.min(cut, sizes.length - 1)
+  }
+  if (!cut) return
+  const messages = replaceMedia(request.messages, (media) => {
+    if (!matches(media.mime, media.bytes) || cut <= 0) return
+    cut--
+    return `[Earlier ${mimeToModality(media.mime)} attachment omitted to fit the request. Read it again if needed.]`
+  })
+  return LLMRequest.update(request, { messages })
+}
 
 export const boundImages = (messages: LLMRequest["messages"]) => {
   const isImage = (mime: string) => mime.toLowerCase().startsWith("image/")
-  const sizes = messages.flatMap((message) =>
-    message.content.flatMap((part) => {
-      if (part.type === "media") return isImage(part.media.mediaType) ? [mediaBytes(part.media)] : []
-      if (part.type !== "tool-result" || part.result.type !== "content") return []
-      return part.result.value.flatMap((item: Content) =>
-        item.type === "file" && isImage(item.mime) ? [item.uri.length] : [],
-      )
-    }),
-  )
+  const sizes: number[] = []
+  replaceMedia(messages, (media) => {
+    if (isImage(media.mime) && media.bytes > 0) sizes.push(media.bytes)
+    return undefined
+  })
   // Replay the images in order, dropping the oldest down to the target whenever the kept payload passes the trigger.
   // A new image then moves the cut only every (trigger - target) bytes instead of on every request, so the replaced
   // prefix, and with it the provider's prompt cache, stays the same between cuts.
@@ -245,7 +339,7 @@ export const boundImages = (messages: LLMRequest["messages"]) => {
 
   let index = 0
   return replaceMedia(messages, (media) => {
-    if (!isImage(media.mime)) return
+    if (!isImage(media.mime) || media.bytes === 0) return
     return index++ < cut ? IMAGE_REMOVED : undefined
   })
 }

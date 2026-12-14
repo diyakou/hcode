@@ -36,6 +36,8 @@ import { Plugin } from "../../plugin.js"
 import { PluginHooks } from "../../plugin/hooks.js"
 import { MAX_STEPS_PROMPT } from "./max-steps.js"
 
+const MAX_MEDIA_RECOVERIES = 4
+
 const CONTINUE_AFTER_INCOMPLETE_STREAM =
   "The previous response was interrupted. Continue from where you left off without repeating completed content."
 
@@ -248,6 +250,8 @@ const layer = Layer.effect(
       let initial: SessionContext.Loaded | undefined = first
       let recoverOverflow = true
       let recoverContinuation = true
+      const trims: Array<Extract<SessionStep.Outcome, { _tag: "TrimMedia" }>> = []
+      const payloads = SessionModelRequest.mediaPayloads()
       while (true) {
         // Reuse boundary preparation once; retries refresh context without delivering more input.
         const loaded = initial ?? (yield* prepareContext(sessionID).pipe(Effect.flatMap(context.load)))
@@ -307,8 +311,11 @@ const layer = Layer.effect(
             // copy once a plugin hook has rewritten it. The step and its tool callbacks live as long as the slowest tool,
             // so they keep only what they use.
             Effect.map((prepared) => ({
-              request: prepared.request,
-              options: prepared.options,
+              request: trims.reduce(
+                (request, trim) => SessionModelRequest.trimMedia(request, trim.classification, trim.detail) ?? request,
+                prepared.request,
+              ),
+              options: { ...prepared.options, http: payloads.wrap(prepared.options.http) },
               retry: prepared.retry,
               executeTool: prepared.executeTool,
             })),
@@ -334,6 +341,7 @@ const layer = Layer.effect(
               retry: proposed,
             }),
           recoverContinuation,
+          recoverMedia: trims.length < MAX_MEDIA_RECOVERIES,
           recoverOverflow: Effect.suspend(() =>
             recoverOverflow
               ? compaction
@@ -424,7 +432,12 @@ const layer = Layer.effect(
             yield* bus.publish(SessionEvent.Synthetic, { sessionID, text: CONTINUE_AFTER_OUTPUT_LIMIT })
             assistantMessageID = SessionMessage.ID.create()
           }),
+          TrimMedia: (outcome) => Effect.sync(() => {
+            payloads.reject()
+            trims.push(outcome)
+          }),
           Compacted: Effect.fnUntraced(function* () {
+            payloads.reject()
             recoverOverflow = false
             assistantMessageID = SessionMessage.ID.create()
           }),

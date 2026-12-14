@@ -522,6 +522,10 @@ describe("ConfigNormalize", () => {
     ])
 
     expect(normalized({ compaction: { buffer: "12.5%" } }).encoded.compaction).toEqual({ buffer: "12.5%" })
+    expect(normalized({ compaction: { background: false } }).encoded.compaction).toEqual({ background: false })
+    expect(normalized({ compaction: { background: "false" } }).diagnostics.map((item) => item.path)).toEqual([
+      ["compaction", "background"],
+    ])
     for (const buffer of ["0%", "100%", "150%"]) {
       const result = normalized({ compaction: { buffer } })
       expect(result.encoded.compaction).toBeUndefined()

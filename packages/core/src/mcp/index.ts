@@ -29,14 +29,21 @@ import { Environment } from "../environment/index.js"
 import { Form } from "../form.js"
 import { Integration } from "../integration.js"
 import { KeyedMutex } from "../effect/keyed-mutex.js"
+import { KV } from "../kv.js"
 import { Location } from "../location.js"
 import { waitForAbort } from "@opencode/util/process"
 import { State } from "../state.js"
 import type { McpClient } from "./client.js"
+import { McpPool } from "./pool.js"
+import { McpResilience } from "./resilience.js"
 
 export const ServerName = Schema.String.pipe(Schema.brand("MCP.ServerName"))
 export type ServerName = typeof ServerName.Type
 export const PromptsChanged = ephemeral({ type: "mcp.prompts.changed", schema: { server: Schema.String } })
+export const Notification = ephemeral({
+  type: "mcp.notification",
+  schema: { server: Schema.String, method: Schema.String, params: Schema.Unknown },
+})
 
 export const Status = Mcp.Status
 export type Status = Mcp.Status
@@ -98,6 +105,11 @@ type ServerEntry = {
   attempt?: { readonly started: number; readonly settled: Latch.Latch }
   scope?: Scope.Closeable
   client?: McpClient.Connection
+  lost?: McpClient.Connection
+  account?: Credential.ID
+  cacheKey?: string
+  retry?: McpResilience.Retry
+  instructions?: string
   tools?: ReadonlyArray<Tool>
   prompts?: ReadonlyArray<Prompt>
   // Set when a remote server is registered as an OAuth integration; the credential lives in the global store.
@@ -124,7 +136,7 @@ const FALLBACK_LIST_TIMEOUT = "5 seconds"
 // persisted session row, so their forms are owned by this opaque sentinel session identifier.
 const GLOBAL_ELICITATION_SESSION_ID = "global"
 const URL_ELICITATION_FIELD_KEY = "elicitation"
-// Connections remain Location-scoped, but shared remote endpoints should not receive concurrent startup bursts.
+// Serialize first acquisition and direct handshakes for each remote endpoint.
 const endpointLoads = KeyedMutex.makeUnsafe<string>()
 
 type Data = {
@@ -203,8 +215,10 @@ export const layer = (options?: Options) =>
       const forms = yield* Form.Service
       const integration = yield* Integration.Service
       const credentials = yield* Credential.Service
+      const kv = yield* KV.Service
       const root = yield* Effect.scope
       const fork = yield* FiberSet.makeRuntime<never, void, never>()
+      fork(McpResilience.prune(kv).pipe(Effect.catchDefect(() => Effect.logWarning("Failed to prune MCP listings"))))
       // Server scopes close in parallel on shutdown, so one slow server's stop grace does not delay
       // the rest past a service restart's kill deadline and leave them orphaned.
       const servers = yield* Scope.fork(root, "parallel")
@@ -273,10 +287,10 @@ export const layer = (options?: Options) =>
         return { name, entry }
       })
 
-      const connectProvider = Effect.fnUntraced(function* (entry: ServerEntry) {
+      const connectProvider = Effect.fnUntraced(function* (entry: ServerEntry, credential?: Credential.Info) {
         if (entry.config.type !== "remote" || !entry.integrationID) return undefined
         const { McpOAuth } = yield* Effect.promise(() => import("./oauth.js"))
-        return yield* McpOAuth.connectProvider({ config: entry.config, integrationID: entry.integrationID }).pipe(
+        return yield* McpOAuth.connectProvider({ config: entry.config, integrationID: entry.integrationID, selection: { credential } }).pipe(
           Effect.provideService(Credential.Service, credentials),
         )
       })
@@ -360,8 +374,28 @@ export const layer = (options?: Options) =>
         ...(entry.config.codemode === undefined ? {} : { codemode: entry.config.codemode }),
       })
 
+      const restoreListing = Effect.fnUntraced(function* (name: ServerName, entry: ServerEntry) {
+        const credential = entry.integrationID ? (yield* credentials.list(entry.integrationID)).at(-1) : undefined
+        const key = McpResilience.key(
+          entry.config, location.directory, location.workspaceID, entry.integrationID, credential?.id, options?.clientInfo,
+        )
+        if (entry.cacheKey === key) return credential
+        const previous = entry.tools
+        entry.account = credential?.id
+        entry.cacheKey = key
+        entry.retry = undefined
+        entry.tools = undefined
+        entry.instructions = undefined
+        const saved = yield* McpResilience.read(kv, key)
+        entry.tools = saved?.tools.map((tool) => toTool(name, entry, tool))
+        entry.instructions = saved?.instructions
+        if (previous || saved) yield* bus.publish(McpEvent.ToolsChanged, { server: name })
+        return credential
+      })
+
       const refreshTools = (name: ServerName, entry: ServerEntry, connection: McpClient.Connection) =>
         connection.tools().pipe(
+          Effect.tap((tools) => entry.cacheKey ? McpResilience.save(kv, entry.cacheKey, tools, connection.instructions) : Effect.void),
           Effect.map((tools) => {
             entry.tools = tools.map((tool) => toTool(name, entry, tool))
           }),
@@ -394,7 +428,7 @@ export const layer = (options?: Options) =>
         Effect.gen(function* () {
           if (entry.client !== connection) return
           yield* Effect.logInfo("mcp session expired, reconnecting", { server: name })
-          yield* stopServer(name, entry)
+          yield* stopServer(name, entry, true)
           yield* startServer(name, entry)
         }).pipe(locks.withLock(name))
 
@@ -405,17 +439,21 @@ export const layer = (options?: Options) =>
         entry: ServerEntry,
         connection: McpClient.Connection,
         run: (connection: McpClient.Connection) => Effect.Effect<A, E>,
-      ) =>
-        run(connection).pipe(
+      ) => {
+        const account = entry.account
+        return run(connection).pipe(
           Effect.catchIf(
             // The client module is loaded lazily, so match the tagged error by tag rather than class.
             (error) => "_tag" in error && error._tag === "MCP.SessionExpiredError",
             (error) =>
               recover(name, entry, connection).pipe(
-                Effect.flatMap(() => (entry.client ? run(entry.client) : Effect.fail(error))),
+                Effect.flatMap(() =>
+                  entry.client && !entry.lost && entry.account === account ? run(entry.client) : Effect.fail(error),
+                ),
               ),
           ),
         )
+      }
 
       const loadCatalog = (name: ServerName, entry: ServerEntry, connection: McpClient.Connection) =>
         recovering(name, entry, connection, (connection) =>
@@ -452,17 +490,25 @@ export const layer = (options?: Options) =>
           ),
         )
 
+      const notify = (server: ServerName, method: string, params: unknown) =>
+        bus.publish(Notification, { server, method, params }, {
+          location: { directory: location.directory, workspaceID: location.workspaceID },
+        }).pipe(Effect.asVoid)
+
       const watch = (name: ServerName, entry: ServerEntry, connection: McpClient.Connection) => {
         const live = whenLive(name, entry, connection)
-        connection.onClose((reason) =>
+        connection.onClose((reason) => {
+          if (entry.client !== connection) return
+          // A foreground call can arrive before the queued callback acquires the lock.
+          entry.lost = connection
           live(
             Effect.gen(function* () {
               entry.status = { status: "failed", error: reason }
-              yield* stopServer(name, entry)
+              yield* stopServer(name, entry, true)
               yield* bus.publish(McpEvent.StatusChanged, { server: name })
             }),
-          ),
-        )
+          )
+        })
         // Background refreshes (list-changed) can observe the expiry too; they do not retry, so
         // reconnect here for them. Foreground calls reconnect through `recovering`.
         connection.onSessionExpired(() => fork(recover(name, entry, connection)))
@@ -475,6 +521,7 @@ export const layer = (options?: Options) =>
         )
         connection.onPromptsChanged(() => live(refreshPrompts(name, entry, connection)))
         connection.onResourcesChanged(() => live(bus.publish(McpEvent.ResourcesChanged, { server: name })))
+        connection.onNotification((method, params) => live(notify(name, method, params)))
       }
 
       const startServer = (name: ServerName, entry: ServerEntry) =>
@@ -488,32 +535,45 @@ export const layer = (options?: Options) =>
           yield* bus.publish(McpEvent.StatusChanged, { server: name })
           const scope = yield* Scope.fork(servers)
           entry.scope = scope
-          const authProvider = yield* connectProvider(entry)
+          const credential = yield* restoreListing(name, entry)
+          const authProvider = yield* connectProvider(entry, credential)
           const { McpClient } = yield* Effect.promise(() => import("./client.js"))
+          const config = entry.config
+          const pooled = config.type === "remote" && config.pool !== false && config.protocol !== "legacy"
+          const handler: McpClient.ElicitationHandler = {
+            create: (input) => elicitation.create(input).pipe(Effect.provideService(Location.Service, location)),
+            complete: elicitation.complete,
+          }
           // List tools as part of connect so a failure here marks the server failed rather than
           // leaving it connected with a silently empty tool list and no path to recover.
           const load = McpClient.connect(
             name,
-            entry.config,
+            pooled ? { ...config, protocol: config.protocol ?? "auto" } : config,
             location.directory,
             authProvider,
-            elicitation,
+            handler,
             options?.clientInfo,
           ).pipe(
             Effect.flatMap((connection) => connection.tools().pipe(Effect.map((tools) => ({ connection, tools })))),
             // A stdio server is spawned on this location's execution plane, not the host's.
             Effect.provideService(Environment.Service, environment),
-            Scope.provide(scope),
           )
-          const result = yield* (
-            entry.config.type === "remote" ? endpointLoads.withLock(entry.config.url)(load) : load
-          ).pipe(Effect.exit)
+          const acquire = pooled
+            ? McpPool.acquire(credentials, McpPool.key(config, entry.integrationID, credential?.id, options?.clientInfo), load, handler, name)
+            : load
+          const result = yield* (config.type === "remote" ? endpointLoads.withLock(config.url)(acquire) : acquire).pipe(
+            Scope.provide(scope),
+            Effect.exit,
+          )
           if (Exit.isSuccess(result)) {
+            entry.retry = undefined
             entry.client = result.value.connection
+            entry.instructions = entry.client.instructions
             entry.tools = result.value.tools.map((tool) => toTool(name, entry, tool))
             entry.prompts = []
             entry.status = { status: "connected" }
             watch(name, entry, result.value.connection)
+            if (entry.cacheKey) yield* McpResilience.save(kv, entry.cacheKey, result.value.tools, entry.instructions)
             yield* Effect.logInfo("mcp connected", { server: name, tools: entry.tools.length })
             // The tool registry reads on this event; a late-connecting server has no other way to appear.
             yield* bus.publish(McpEvent.ToolsChanged, { server: name })
@@ -529,6 +589,8 @@ export const layer = (options?: Options) =>
             error instanceof McpClient.NeedsAuthError
               ? { status: "needs_auth", error: error.message }
               : { status: "failed", error: error instanceof Error ? error.message : String(error) }
+          if (entry.status.status === "failed" && entry.tools)
+            entry.retry = McpResilience.nextRetry(entry.retry, yield* Clock.currentTimeMillis)
           yield* Effect.logWarning("mcp connect failed", { server: name, status: entry.status })
           yield* bus.publish(McpEvent.StatusChanged, { server: name })
         }).pipe(
@@ -544,15 +606,21 @@ export const layer = (options?: Options) =>
           Effect.annotateLogs({ server: name, directory: location.directory, connectionID: crypto.randomUUID() }),
         )
 
-      const stopServer = Effect.fnUntraced(function* (name: ServerName, entry: ServerEntry) {
+      const stopServer = Effect.fnUntraced(function* (name: ServerName, entry: ServerEntry, retain = false) {
         const scope = entry.scope
-        if (!scope) return
+        if (!scope && !entry.tools) return
         entry.scope = undefined
         entry.client = undefined
-        entry.tools = undefined
+        entry.lost = undefined
+        if (!retain) {
+          entry.retry = undefined
+          entry.cacheKey = undefined
+          entry.tools = undefined
+          entry.instructions = undefined
+        }
         entry.prompts = undefined
-        yield* Scope.close(scope, Exit.void)
-        yield* bus.publish(McpEvent.ToolsChanged, { server: name })
+        if (scope) yield* Scope.close(scope, Exit.void)
+        if (!retain) yield* bus.publish(McpEvent.ToolsChanged, { server: name })
         yield* bus.publish(McpEvent.ResourcesChanged, { server: name })
         yield* bus.publish(PromptsChanged, { server: name })
       })
@@ -686,6 +754,11 @@ export const layer = (options?: Options) =>
           result.connection.onToolsChanged(() =>
             locked(Effect.suspend(() => (attached.get(name)?.at(-1) === entry ? refresh : Effect.void))),
           )
+          result.connection.onNotification((method, params) =>
+            locked(Effect.suspend(() =>
+              attached.get(name)?.at(-1) === entry ? notify(name, method, params) : Effect.void,
+            )),
+          )
           yield* Effect.logInfo("mcp client attached", { server: name, tools: entry.tools.length })
           yield* bus.publish(McpEvent.ToolsChanged, { server: name })
           return entry
@@ -710,7 +783,10 @@ export const layer = (options?: Options) =>
               attempt: { started, settled: Latch.makeUnsafe() },
             })
           }
-          yield* Effect.forEach(entries, ([name, entry]) => register(name, entry), { discard: true })
+          yield* Effect.forEach(entries, ([name, entry]) => Effect.gen(function* () {
+            yield* register(name, entry)
+            if (!entry.config.disabled) yield* restoreListing(name, entry)
+          }).pipe(locks.withLock(name)), { discard: true })
           applied = servers
 
           // Initial connections stay asynchronous so one slow server does not block Location startup.
@@ -758,6 +834,9 @@ export const layer = (options?: Options) =>
             const entry = entries.get(name)
             if (!entry || entry.integrationID !== integrationID) return
             if (entry.status.status === "disabled") return
+            // A foreground call and a queued switch event can observe the same selection.
+            // Recheck under the lock so the second one keeps the first one's connection and retry state.
+            if (entry.account === (yield* credentials.list(integrationID)).at(-1)?.id) return
             yield* stopServer(name, entry)
             yield* startServer(name, entry)
           }).pipe(locks.withLock(name))
@@ -842,7 +921,7 @@ export const layer = (options?: Options) =>
         attach: Effect.fn("MCP.attach")(function* (client, transport) {
           yield* attach(ServerName.make(client), transport)
         }),
-        // Reads report what is connected now; servers still starting contribute once they publish a change.
+        // Keep the last successful listing available during recovery.
         tools: Effect.fn("MCP.tools")(function* () {
           const clients = Array.from(attached.values()).flatMap((stack) => stack.at(-1)?.tools ?? [])
           // Match callTool: an attached client's tool shadows a configured server's tool of the same name.
@@ -887,13 +966,27 @@ export const layer = (options?: Options) =>
           }
           const target = yield* requireServer(server)
           yield* target.entry.startup.await
-          if (!target.entry.client)
+          const entry = target.entry
+          // Credential events are asynchronous. Never dispatch on the old account while its switch is queued.
+          if (entry.integrationID && entry.account !== (yield* credentials.list(entry.integrationID)).at(-1)?.id) {
+            yield* reconnect(entry.integrationID)
+          }
+          if (!entry.client || entry.lost) {
+            yield* Effect.gen(function* () {
+              if (entries.get(server) !== entry || !entry.tools) return
+              if (!entry.lost && entry.status.status !== "failed") return
+              if (entry.retry && (yield* Clock.currentTimeMillis) < entry.retry.retryAt) return
+              yield* stopServer(server, entry, true)
+              yield* startServer(server, entry)
+            }).pipe(locks.withLock(server))
+          }
+          if (entries.get(server) !== entry || !entry.client || entry.lost)
             return yield* new ToolCallError({
               server: target.name,
               tool: input.name,
               message: unavailable(target.name, target.entry.status),
             })
-          const result = yield* recovering(target.name, target.entry, target.entry.client, (connection) =>
+          const result = yield* recovering(target.name, entry, entry.client, (connection) =>
             connection.callTool({ name: input.name, args: input.args, sessionID: input.sessionID }),
           ).pipe(
             Effect.mapError(
@@ -910,7 +1003,7 @@ export const layer = (options?: Options) =>
         instructions: Effect.fn("MCP.instructions")(function* () {
           return Array.from(entries)
             .flatMap(([server, entry]) => {
-              const instructions = entry.client?.instructions
+              const instructions = entry.instructions
               if (!instructions) return []
               return [{ server, instructions }]
             })
@@ -993,7 +1086,7 @@ export function configured(options?: Options) {
   return makeLocationNode({
     service: Service,
     layer: layer(options),
-    deps: [Location.node, Environment.node, Bus.node, Form.node, Integration.node, Credential.node],
+    deps: [Location.node, Environment.node, Bus.node, Form.node, Integration.node, Credential.node, KV.node],
   })
 }
 

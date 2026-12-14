@@ -1,5 +1,6 @@
 import { batch, createEffect, createMemo, on } from "solid-js"
 import { createStore } from "solid-js/store"
+import { Houshiar } from "@opencode/schema/houshiar"
 import type { ComposerControls } from "./adapter"
 import { useLocal, type ModelKey, type ModelSelection } from "@/providers/models/selection"
 import { useWorkspaceLocation } from "@/workspaces/location"
@@ -164,7 +165,9 @@ export function createComposerModelSelection(input: {
   const key = () => {
     if (!configuredModel.ready()) return
 
-    return [prompt.model.current(), input.agent()?.model, configuredModel(), recent(), fallback()].find(
+    const auto = { providerID: Houshiar.id, modelID: Houshiar.autoModel }
+
+    return [prompt.model.current(), input.agent()?.model, configuredModel(), auto, recent(), fallback()].find(
       (item): item is ModelKey => !!item && valid(item),
     )
   }

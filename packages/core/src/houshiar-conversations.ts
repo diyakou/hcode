@@ -109,6 +109,7 @@ export const restore = Effect.fn("HoushiarConversations.restore")(function* (
           sessionID,
           text: content,
           ...(files.length ? { files } : {}),
+          metadata: { source: "houshiar-history" },
           resume: false,
         })
         yield* bus.publish(SessionEvent.InboxDelivered, { sessionID, inboxID: admitted.id })

@@ -23,6 +23,7 @@ import { ConfigPolicy } from "@opencode/schema/config/policy"
 import { Config } from "@opencode/core/config"
 import { ConfigMcpPlugin } from "@opencode/core/config/plugin/mcp"
 import { Credential } from "@opencode/core/credential"
+import { KV } from "@opencode/core/kv"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Bus } from "@opencode/core/bus"
@@ -34,6 +35,7 @@ import { EnvironmentUnavailable } from "@opencode/core/environment/unavailable"
 import { Location } from "@opencode/core/location"
 import { Mcp } from "@opencode/core/mcp/index"
 import { McpClient } from "@opencode/core/mcp/client"
+import { McpPool } from "@opencode/core/mcp/pool"
 import { McpStdio } from "@opencode/core/mcp/stdio"
 import { Permission } from "@opencode/core/permission"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -418,6 +420,11 @@ function resourceMcpLayer(
           },
         }),
         Layer.mock(Credential.Service, {}),
+        Layer.mock(KV.Service, {
+          get: () => Effect.undefined,
+          set: () => Effect.void,
+          scan: () => Effect.succeed({ entries: [] }),
+        }),
         overrides?.environment ?? hostEnvironmentLayer,
       ),
     ),
@@ -2223,6 +2230,7 @@ const shutdownIt = testEffect(
       Bus.node,
       Integration.node,
       Credential.node,
+      KV.node,
       Form.node,
       Environment.node,
       Location.node,
@@ -2238,6 +2246,274 @@ const shutdownIt = testEffect(
     ],
   ),
 )
+shutdownIt.live("restores only the active account's saved MCP listing across switches and layer restarts", () =>
+  Effect.gen(function* () {
+    const credentials = yield* Credential.Service
+    let offline = false
+    const server = yield* resourceServer({
+      modern: true,
+      tools: [{ name: "personal", inputSchema: { type: "object" }, _meta: { owner: "personal" } }],
+      respond: () => offline ? new Response(null, { status: 403 }) : undefined,
+    })
+    const root = yield* Effect.scope
+    const config = new ConfigMCP.Remote({ type: "remote", url: server.url, protocol: "2026-07-28" })
+    const scope = yield* Scope.fork(root)
+    const service = Context.get(yield* Layer.buildWithScope(Mcp.layer(), scope), Mcp.Service)
+    yield* service.add("fixture", { ...config, disabled: true })
+    const integrationID = (yield* service.servers())[0]?.integrationID
+    if (!integrationID) return yield* Effect.die(new Error("Expected MCP integration"))
+    const create = (label: string, activate: boolean) => credentials.create({
+      integrationID,
+      label,
+      activate,
+      value: Credential.OAuth.make({
+        type: "oauth", methodID: Integration.MethodID.make(integrationID), access: label, refresh: "", expires: 0,
+        metadata: { serverUrl: server.url, tokenType: "Bearer" },
+      }),
+    })
+    const personal = yield* create("personal", true)
+    const work = yield* create("work", false)
+    yield* service.add("fixture", config)
+    yield* service.callTool({ server: "fixture", name: "echo" })
+    const listed = yield* service.tools()
+    expect(listed.find((tool) => tool.name === "personal")?._meta).toEqual({ owner: "personal" })
+    const instructions = yield* service.instructions()
+    expect(instructions).toEqual([{ server: Mcp.ServerName.make("fixture"), instructions: "Use the resources tools." }])
+    offline = true
+    yield* credentials.activate(work.id)
+    yield* service.callTool({ server: "fixture", name: "echo" }).pipe(Effect.flip)
+    expect(yield* service.tools()).toEqual([])
+    expect(yield* service.instructions()).toEqual([])
+    yield* State.shutdown(Scope.close(scope, Exit.void))
+    yield* credentials.activate(personal.id)
+    const reopened = Context.get(yield* Layer.buildWithScope(Mcp.layer(), root), Mcp.Service)
+    yield* reopened.add("fixture", config)
+    expect(yield* reopened.tools()).toEqual(listed)
+    expect(yield* reopened.instructions()).toEqual(instructions)
+    yield* reopened.callTool({ server: "fixture", name: "echo" }).pipe(Effect.flip)
+    expect(yield* reopened.tools()).toEqual(listed)
+    yield* reopened.add("fixture", { ...config, headers: { tenant: "other" } })
+    expect(yield* reopened.tools()).toEqual([])
+    expect(yield* reopened.instructions()).toEqual([])
+    yield* reopened.add("fixture", { ...config, disabled: true })
+    yield* credentials.activate(work.id)
+    yield* credentials.activate(personal.id)
+    yield* reopened.callTool({ server: "fixture", name: "echo" }).pipe(Effect.flip)
+    expect((yield* reopened.servers())[0]?.status.status).toBe("disabled")
+    expect(yield* reopened.tools()).toEqual([])
+    expect(yield* reopened.instructions()).toEqual([])
+    expect(server.state.toolCalls).toHaveLength(1)
+  }),
+)
+
+shutdownIt.live("invalidates every MCP borrower on loss and never replays the failed call", () =>
+  Effect.gen(function* () {
+    let attempts = 0
+    const server = yield* resourceServer({
+      modern: true,
+      respond: async (request) => {
+        if (request.method !== "POST") return
+        const body: unknown = await request.clone().json()
+        if (!isJSONRPCRequest(body) || body.method !== "tools/call") return
+        if (++attempts === 1) return new Response(null, { status: 503 })
+      },
+    })
+    const root = yield* Effect.scope
+    const open = Effect.fnUntraced(function* (folder: string) {
+      const directory = AbsolutePath.make(path.join(import.meta.dir, folder))
+      const context = yield* Layer.buildWithScope(Mcp.layer(), root).pipe(
+        Effect.provideService(Location.Service, Location.Service.of(location({ directory }))),
+      )
+      const service = Context.get(context, Mcp.Service)
+      yield* service.add("fixture", { type: "remote", url: server.url, oauth: false, protocol: "2026-07-28" })
+      expect((yield* settled(service, "fixture"))?.status).toBe("connected")
+      return service
+    })
+    const a = yield* open("a")
+    const b = yield* open("b")
+    expect(server.state.toolLists).toBe(1)
+    const call = (service: Mcp.Interface, id: number) => service.callTool({ server: "fixture", name: "echo", args: { id } })
+    yield* call(a, 1).pipe(Effect.flip)
+    for (const service of [a, b]) {
+      yield* service.servers().pipe(
+        Effect.repeat({ until: (items) => items[0]?.status.status === "failed", schedule: Schedule.spaced("10 millis") }),
+        Effect.timeout("5 seconds"),
+      )
+      expect((yield* service.tools()).map((tool) => tool.name)).toEqual(["echo"])
+    }
+    expect(attempts).toBe(1)
+    yield* Effect.all([call(a, 2), call(b, 3)], { concurrency: "unbounded" })
+    expect(attempts).toBe(3)
+    expect(server.state.toolLists).toBe(2)
+    expect(server.state.toolCalls.map((call) => call.arguments?.id).sort()).toEqual([2, 3])
+  }),
+)
+
+testEffect(Layer.empty).effect("backs off failed MCP reconnects and resets after recovery", () =>
+  Effect.gen(function* () {
+    let down = false
+    let rejected = 0
+    const server = yield* resourceServer({
+      modern: true,
+      respond: async (request) => {
+        if (request.method !== "POST") return
+        const body: unknown = await request.clone().json()
+        if (!isJSONRPCRequest(body)) return
+        if (body.method === "tools/call" && down) return new Response(null, { status: 503 })
+        if (body.method === "tools/list" && down) {
+          rejected++
+          return new Response(null, { status: 400 })
+        }
+      },
+    })
+    const config = new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false, protocol: "2026-07-28" })
+    yield* Effect.gen(function* () {
+      const service = yield* Mcp.Service
+      const call = service.callTool({ server: "resources", name: "echo" })
+      yield* call
+      down = true
+      yield* call.pipe(Effect.flip)
+      yield* call.pipe(Effect.flip)
+      expect(rejected).toBe(1)
+      yield* TestClock.adjust("999 millis")
+      yield* call.pipe(Effect.flip)
+      expect(rejected).toBe(1)
+      yield* TestClock.adjust("1 millis")
+      yield* call.pipe(Effect.flip)
+      expect(rejected).toBe(2)
+      down = false
+      yield* TestClock.adjust("1999 millis")
+      yield* call.pipe(Effect.flip)
+      yield* TestClock.adjust("1 millis")
+      yield* call
+      down = true
+      yield* call.pipe(Effect.flip)
+      yield* call.pipe(Effect.flip)
+      expect(rejected).toBe(3)
+      down = false
+      yield* TestClock.adjust("1 second")
+      yield* call
+      expect(server.state.toolCalls).toHaveLength(3)
+    }).pipe(Effect.provide(resourceMcpLayer(config)))
+  }),
+)
+
+testEffect(Layer.mock(Credential.Service, {})).effect("fans out custom MCP notifications only to active leases", () =>
+  Effect.gen(function* () {
+    const owner = yield* Credential.Service
+    const root = yield* Effect.scope
+    const scope = yield* Scope.fork(root)
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+    const server = new Server({ name: "notifications", version: "1.0.0" }, { capabilities: {} })
+    yield* Effect.addFinalizer(() => Effect.promise(() => server.close()))
+    yield* Effect.promise(() => server.connect(serverTransport))
+    const load = McpClient.connect("fixture", { type: "attached", transport: clientTransport }, import.meta.dir).pipe(
+      Effect.provide(hostEnvironmentLayer),
+      // Attached transports use the legacy handshake. Only modern connections are eligible for sharing.
+      Effect.map((connection) => ({ connection: { ...connection, modern: true }, tools: [] })),
+    )
+    const handler: McpClient.ElicitationHandler = {
+      create: () => Effect.die("unexpected elicitation"),
+      complete: () => Effect.void,
+    }
+    const first = yield* McpPool.acquire(owner, "fixture", load, handler, "first").pipe(Scope.provide(scope))
+    const second = yield* McpPool.acquire(owner, "fixture", Effect.die("expected a shared connection"), handler, "second")
+    const received: [string, unknown][][] = [[], []]
+    const before = yield* Deferred.make<void>()
+    const after = yield* Deferred.make<void>()
+    first.connection.onNotification((method, params) => {
+      received[0].push([method, params])
+    })
+    second.connection.onNotification((method, params) => {
+      received[1].push([method, params])
+      Deferred.doneUnsafe(received[1].length === 1 ? before : after, Exit.void)
+    })
+
+    const method = "notifications/fixture/update"
+    yield* Effect.promise(() => serverTransport.send({ jsonrpc: "2.0", method, params: { id: 1 } }))
+    yield* Deferred.await(before)
+    expect(received).toEqual([[[method, { id: 1 }]], [[method, { id: 1 }]]])
+
+    yield* Scope.close(scope, Exit.void)
+    yield* Effect.promise(() => serverTransport.send({ jsonrpc: "2.0", method, params: { id: 2 } }))
+    yield* Deferred.await(after)
+    expect(received).toEqual([[[method, { id: 1 }]], [[method, { id: 1 }], [method, { id: 2 }]]])
+  }),
+)
+
+shutdownIt.live("shares modern MCP discovery across Locations until the last matching lease closes", () =>
+  Effect.gen(function* () {
+    const server = yield* resourceServer({ modern: true, resources: false })
+    const root = yield* Effect.scope
+    const open = Effect.fnUntraced(function* (folder: string, config: ConfigMCP.Remote) {
+      const scope = yield* Scope.fork(root)
+      const directory = AbsolutePath.make(path.join(import.meta.dir, folder))
+      const context = yield* Layer.buildWithScope(Mcp.layer(), scope).pipe(
+        Effect.provideService(Location.Service, Location.Service.of(location({ directory }))),
+      )
+      const service = Context.get(context, Mcp.Service)
+      yield* service.add("fixture", config)
+      yield* service.callTool({ server: "fixture", name: "echo" })
+      return { service, close: State.shutdown(Scope.close(scope, Exit.void)) }
+    })
+    const config = new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false, headers: { a: "1", b: "2" } })
+    const [first, second] = yield* Effect.all(
+      [open("first", config), open("second", new ConfigMCP.Remote({ ...config, headers: { b: "2", a: "1" } }))],
+      { concurrency: "unbounded" },
+    )
+    expect(server.state.toolLists).toBe(1)
+    yield* open("other", new ConfigMCP.Remote({ ...config, headers: { a: "3", b: "2" } }))
+    expect(server.state.toolLists).toBe(2)
+    const direct = new ConfigMCP.Remote({ ...config, protocol: "2026-07-28", pool: false })
+    yield* open("direct-a", direct)
+    yield* open("direct-b", direct)
+    expect(server.state.toolLists).toBe(4)
+    yield* first.close
+    yield* second.service.callTool({ server: "fixture", name: "echo" })
+    expect(server.state.toolLists).toBe(4)
+    yield* second.close
+    yield* open("replacement", config)
+    expect(server.state.toolLists).toBe(5)
+  }),
+)
+
+testEffect(Layer.empty).live("retains MCP tool metadata after loss and reconnects once for concurrent callers", () =>
+  Effect.gen(function* () {
+    let attempts = 0
+    const server = yield* resourceServer({
+      modern: true,
+      malformedTool: true,
+      respond: async (request) => {
+        if (request.method !== "POST") return
+        const body: unknown = await request.clone().json()
+        if (!isJSONRPCRequest(body) || body.method !== "tools/call") return
+        attempts++
+        if (attempts === 1 || attempts === 4) return new Response(null, { status: 503 })
+      },
+    })
+    const config = new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false, protocol: "2026-07-28" })
+    yield* Effect.gen(function* () {
+      const service = yield* Mcp.Service
+      expect((yield* settled(service))?.status).toBe("connected")
+      const tools = yield* service.tools()
+      expect(tools.find((tool) => tool.name === "full")?._meta).toEqual({ "example/key": 1 })
+      const call = service.callTool({ server: "resources", name: "echo" })
+      yield* call.pipe(Effect.flip)
+      expect(attempts).toBe(1)
+      expect(yield* service.tools()).toEqual(tools)
+      yield* Effect.all([call, call], { concurrency: "unbounded" })
+      expect(server.state.toolLists).toBe(2)
+      expect(server.state.toolCalls).toHaveLength(2)
+      yield* call.pipe(Effect.flip)
+      yield* service.disconnect("resources")
+      expect(yield* service.tools()).toEqual([])
+      expect(yield* service.instructions()).toEqual([])
+      yield* call.pipe(Effect.flip)
+      expect(attempts).toBe(4)
+    }).pipe(Effect.provide(resourceMcpLayer(config)))
+  }),
+)
+
 shutdownIt.effect("discards in-flight and queued MCP notifications after its layer closes", () =>
   Effect.gen(function* () {
     const bus = yield* Bus.Service

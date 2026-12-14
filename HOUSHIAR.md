@@ -20,6 +20,13 @@ The gateway base URL is `https://api.houshiar-ai.ir/v1` (defined in `packages/sc
 - Inventories refresh through the existing account-aware cache, including when the active API key changes. No model names are hardcoded.
 - Houshiar retries model discovery every 30 seconds. The new-session screen keeps API connection and model reload actions available; reload forces discovery with the saved key without entering it again.
 
+### Background work and automations
+
+- Subagents run in the background by default; request foreground execution when the parent must wait. A tracked shell command that outlasts its foreground timeout keeps running as the same process, with output available at the path returned by the tool.
+- Automatic compaction prepares its summary in the background by default. Set `compaction.background` to `false` to stream it inline; the legacy `experimental.background_compaction` is honored when no explicit `compaction.background` is set.
+- Ask the agent to create an automation, then use `/automation` to view and manage it in the graphical app or TUI. Automations support timers and, with `experimental.mcp_events: true`, notifications from MCP servers in the same workspace location. Set `automations: false` to disable them for a location. `/task` continues to manage scheduled tasks separately.
+- Compatible remote MCP connections are pooled by default. Set `pool: false` on an individual remote MCP server to keep its connection separate.
+
 ### Auto selection
 
 The picker lists only models returned by the gateway. When the gateway offers a model with ID `auto`, new sessions prefer it over recent models; explicit model selections and configured agent models still take precedence. Auto requests are sent to the gateway unchanged, and any routing is handled by the backend. If Auto is not offered, no local Auto model is added.

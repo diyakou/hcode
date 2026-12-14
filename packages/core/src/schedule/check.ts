@@ -29,6 +29,11 @@ const CODE_LIMITS: CodeMode.ExecutionLimits = {
 }
 
 const FORBIDDEN_CODE_TOOLS = new Set([
+  "opencode.automation_create",
+  "opencode.automation_run",
+  "opencode.automation_pause",
+  "opencode.automation_resume",
+  "opencode.automation_delete",
   "opencode.schedule_create",
   "opencode.schedule_pause",
   "opencode.schedule_resume",

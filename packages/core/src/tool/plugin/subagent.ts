@@ -16,11 +16,12 @@ import { SubagentJob } from "../../session/subagent-job.js"
 
 export const name = "subagent"
 
-const backgroundResult = (sessionID: SessionSchema.ID) => ({
+const backgroundResult = (sessionID: SessionSchema.ID, notificationID: Job.Info["notificationID"]) => ({
+  notificationID,
   sessionID,
   status: "running" as const,
   output: [
-    `The subagent is working in the background (sessionID: ${sessionID}). You will be notified automatically when it finishes.`,
+    `The subagent is working in the background (sessionID: ${sessionID}). You will receive a <subagent> message when it finishes.`,
     "DO NOT sleep, poll for progress, ask the subagent for status, or duplicate this subagent's work; avoid working with the same files or topics it is using.",
     "Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.",
     "To send it follow-ups or change its instructions while it runs, call subagent again with this sessionID.",
@@ -44,7 +45,7 @@ export const Input = Schema.Struct({
   }),
   background: Schema.optionalKey(Schema.Boolean).annotate({
     description:
-      "Run the subagent in the background and return immediately. You will be notified when it completes. DO NOT sleep, poll, or proactively check on its progress.",
+      "Defaults to true. Return immediately and receive a <subagent> report when the work finishes. Set false to wait for the result inline.",
   }),
 })
 
@@ -57,12 +58,12 @@ export const description = [
   "Spawns an agent in a child session to work on the specified task.",
   "Proactively use subagents when tasks require searching across the codebase, researching complex topics, or can be divided into independent workers.",
   "You can invoke multiple subagents in parallel in a single turn to divide research or execution across independent subtasks for faster and more thorough results.",
-  "The output includes a sessionID you can pass back later to continue that specific conversation with the subagent.",
+  "By default, the call returns immediately with a sessionID and you receive a <subagent> report when the work finishes.",
+  "Pass the returned sessionID to continue the same child conversation. A follow-up to a running child joins its current run.",
   "New child sessions start with fresh context, so include all relevant context and instructions when you don't pass a sessionID.",
   "User images in the parent's current context are attached automatically, including new images when following up with an existing child.",
-  "Foreground (default) runs the subagent to completion and returns its final response.",
-  "Background mode (background=true) launches it asynchronously and returns immediately; you are notified when it finishes.",
-  "Use background only for independent work that you will not work on yourself while it runs.",
+  "While the child runs, work on independent tasks or briefly tell the user what you launched and end your response. Do not sleep, poll, or ask the child for status.",
+  "Set background=false for foreground execution when you need the final response inline.",
   "For parallel work, first define separate tasks with exclusive file or topic ownership. Do not assign the same files, edits, or research question to multiple agents, and do not work on a subagent-owned scope until it finishes.",
   "Prefer subagents for bounded research, review, or isolated file changes. Keep integration and final verification in the parent session.",
 ].join("\n")
@@ -209,7 +210,7 @@ export const Plugin = {
                     ),
                   ))
 
-              const background = input.background === true
+              const background = input.background ?? true
               yield* context.progress({ sessionID: child.id, status: "running" })
 
               const files = yield* Effect.gen(function* () {
@@ -274,14 +275,21 @@ export const Plugin = {
                 agent: agent.name,
                 description: input.description,
               }
-              yield* subagents.start(recovery)
+              const started = yield* subagents.start(recovery)
 
               if (background) {
-                yield* subagents.background(recovery)
-                return backgroundResult(child.id)
+                const notificationID = yield* subagents.background(recovery)
+                return backgroundResult(child.id, notificationID)
               }
 
-              const result = yield* jobs.block({ id: child.id, sessionID: context.sessionID }).pipe(
+              // A joined background generation already has a completion observer. Its background
+              // signal is settled, so wait for its actual result without registering another observer.
+              const wait = started.notificationID
+                ? jobs.wait({ id: child.id }).pipe(
+                    Effect.map(({ info }) => (info ? { type: "finished" as const, info } : undefined)),
+                  )
+                : jobs.block({ id: child.id, sessionID: context.sessionID })
+              const result = yield* wait.pipe(
                 Effect.onInterrupt(() =>
                   Effect.all([sessions.interrupt(child.id), jobs.cancel(child.id)], {
                     discard: true,
@@ -290,7 +298,7 @@ export const Plugin = {
               )
               if (result?.type === "backgrounded") {
                 yield* subagents.notify(recovery, result.info.started_at)
-                return backgroundResult(child.id)
+                return backgroundResult(child.id, result.info.notificationID)
               }
               // Failure surfaces keep the sessionID visible so the model can continue the child.
               if (result?.info.status === "error")
@@ -306,12 +314,16 @@ export const Plugin = {
               }
             }).pipe(
               Effect.map((output) => ({
-                output,
+                output: { sessionID: output.sessionID, status: output.status, output: output.output },
                 content:
                   output.status === "completed"
                     ? `<subagent sessionID="${output.sessionID}" state="completed">\n${output.output}\n</subagent>`
                     : output.output,
-                metadata: { sessionID: output.sessionID, status: output.status },
+                metadata: {
+                  sessionID: output.sessionID,
+                  status: output.status,
+                  ...(output.status === "running" && output.notificationID ? { notificationID: output.notificationID } : {}),
+                },
               })),
             ),
         }),

@@ -262,7 +262,7 @@ export const layer = Layer.effect(
 
     const state = State.create<Settings, Editor>({
       name: "session-compaction",
-      initial: () => ({ auto: true, keep: 15_000, precompute: false }),
+      initial: () => ({ auto: true, keep: 15_000, precompute: true }),
       editor: (settings) => ({
         configure: (update) => {
           Object.assign(settings, update)
@@ -651,7 +651,9 @@ export const layer = Layer.effect(
         const cause = attempt.failure
         if (!(cause instanceof AIError)) return yield* Effect.fail(cause)
         const error = toSessionError(cause)
-        const tooLarge = cause.reason._tag === "InvalidRequest" && cause.reason.classification === "payload-too-large"
+        const tooLarge =
+          cause.reason._tag === "InvalidRequest" &&
+          (cause.reason.classification === "payload-too-large" || cause.reason.classification === "media-limit")
 
         if (tooLarge && (request === prepared.request || request === shrink.history)) {
           asText = true

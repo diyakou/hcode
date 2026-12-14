@@ -34,6 +34,9 @@ export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
       description:
         "Settings for the experimental_image_generate tool, which is offered while a connected provider has an image model.",
     }),
+  mcp_events: Schema.Boolean.pipe(optional).annotate({
+    description: "Allow automations to subscribe to MCP events. Defaults to false.",
+  }),
   schedules: Schema.Boolean.pipe(optional).annotate({
     description: "Enable experimental scheduled tasks that wake a session with a prompt. Defaults to false.",
   }),

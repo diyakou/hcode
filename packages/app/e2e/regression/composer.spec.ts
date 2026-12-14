@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test"
-import { NO_PROVIDER, SERVER, T0, expectPath, holdRoute, provider, sessionHref } from "../utils/app"
+import { NO_PROVIDER, SERVER, T0, automation, expectPath, holdRoute, provider, sessionHref } from "../utils/app"
 import { mockWorkspace, openDraft, openSession } from "../utils/workspace"
 import { mockPluginsActivating, type MockServerConfig } from "../utils/mock-server"
 
@@ -1123,6 +1123,55 @@ test("lists OpenCode's free models in the model picker however old they are", as
   await expect(models.locator('[data-option-key="opencode:old-paid"]')).toHaveCount(0)
 })
 
+test("/automation manages a scheduled action and requires confirmation before deletion", async ({ page }) => {
+  const actions: string[] = []
+  const item = automation({ sessionID: "ses_automation", location: { directory: "C:/OpenCode/Automation" } })
+  const { editor } = await openSession(page, {
+    name: "Automation",
+    provider: NO_PROVIDER,
+    automations: [item],
+    onAutomationAction: (action, id) => actions.push(`${action}:${id}`),
+  })
+
+  await editor.fill("/automation")
+  await expect(page.locator('[data-suggestion-id="automation.list"]')).toHaveAttribute("data-active", "")
+  await editor.press("Enter")
+  const dialog = page.getByRole("dialog", { name: "Manage automations", exact: true })
+  const button = (name: string) => dialog.getByRole("button", { name, exact: true })
+  await expect(dialog.getByRole("heading", { name: "Daily review", exact: true })).toBeVisible()
+  await expect(dialog.getByText("ses_automation", { exact: true })).toBeVisible()
+  await expect(dialog.getByText("Cron: 0 9 * * * (UTC)", { exact: true })).toBeVisible()
+  await expect(dialog.getByText("Active", { exact: true })).toBeVisible()
+
+  await button("Run now").click()
+  await expect.poll(() => actions).toEqual(["run:aut_daily_review"])
+  await expect(button("Pause")).toBeEnabled()
+  await button("Pause").click()
+  await expect(dialog.getByText("Paused", { exact: true })).toBeVisible()
+  await expect(button("Run now")).toHaveCount(0)
+  await button("Resume").click()
+  await expect(dialog.getByText("Active", { exact: true })).toBeVisible()
+  await expect(button("Run now")).toBeEnabled()
+
+  await button("Delete").click()
+  await expect(button("Confirm deletion")).toBeEnabled()
+  await button("Cancel").click()
+  await expect(button("Confirm deletion")).toHaveCount(0)
+  await expect(button("Delete")).toBeEnabled()
+  expect(actions).toEqual(["run:aut_daily_review", "pause:aut_daily_review", "resume:aut_daily_review"])
+
+  await button("Delete").click()
+  await button("Confirm deletion").click()
+  await expect(dialog.getByText("No automations yet.", { exact: true })).toBeVisible()
+  await expect(dialog.getByRole("heading", { name: "Daily review", exact: true })).toHaveCount(0)
+  expect(actions).toEqual([
+    "run:aut_daily_review",
+    "pause:aut_daily_review",
+    "resume:aut_daily_review",
+    "delete:aut_daily_review",
+  ])
+})
+
 test("lists slash commands in their built-in order", async ({ page }) => {
   const { editor } = await openSession(page, {
     name: "ComposerSlash",
@@ -1142,12 +1191,16 @@ test("lists slash commands in their built-in order", async ({ page }) => {
     "/new",
     "/undo",
     "/compact",
+    "/delegate",
+    "/task",
     "/fork",
     "/export",
     "/open",
     "/terminal",
     "/mcp",
+    "/automation",
     "/model",
+    "/usage",
     "/connect",
     "/reload",
     "/btw",

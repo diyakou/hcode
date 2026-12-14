@@ -211,6 +211,7 @@ export function normalize(input: unknown): Result {
     enterprise: Info.fields.enterprise,
     username: Info.fields.username,
     timezone: Info.fields.timezone,
+    automations: Info.fields.automations,
     snapshots: Info.fields.snapshots,
     media: Info.fields.media,
     tool_output: Info.fields.tool_output,
@@ -353,14 +354,15 @@ function normalizeCompaction(
   unsupportedIfPresent(input.compaction, "tail_turns", ["compaction", "tail_turns"], diagnostics)
   unsupportedIfPresent(input.compaction, "prune", ["compaction", "prune"], diagnostics)
   const result: Record<string, unknown> = {}
-  if (own(input.compaction, "auto")) {
+  for (const key of ["auto", "background"] as const) {
+    if (!own(input.compaction, key)) continue
     const value = decodeEncoded(
-      ConfigCompaction.Info.fields.auto,
-      input.compaction.auto,
-      ["compaction", "auto"],
+      ConfigCompaction.Info.fields[key],
+      input.compaction[key],
+      ["compaction", key],
       diagnostics,
     )
-    if (value !== undefined) result.auto = value
+    if (value !== undefined) result[key] = value
   }
   const legacyTokens = own(input.compaction, "preserve_recent_tokens")
     ? decodeEncoded(
@@ -503,6 +505,15 @@ function normalizeExperimental(
           diagnostics,
         )
         if (value !== undefined) result.image_generate = value
+      }
+      if (own(experimental, "mcp_events")) {
+        const value = decodeEncoded(
+          ConfigExperimental.Info.fields.mcp_events,
+          experimental.mcp_events,
+          ["experimental", "mcp_events"],
+          diagnostics,
+        )
+        if (value !== undefined) result.mcp_events = value
       }
       if (own(experimental, "schedules")) {
         const value = decodeEncoded(

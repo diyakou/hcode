@@ -215,6 +215,18 @@ describe("mission plugin", () => {
     }),
   )
 
+  for (const source of ["schedule", "automation"] as const)
+    it.live(`preserves ${source} prompts without auto activating`, () =>
+      Effect.gen(function* () {
+        const session = yield* project()
+        const sessions = yield* Session.Service
+        const metadata = { [source]: { id: "test", run: 1 } }
+        const admitted = yield* sessions.prompt({ sessionID: session.id, text: "Fix parser", metadata, resume: false })
+        expect(admitted).toMatchObject({ payload: { text: "Fix parser", metadata } })
+        expect(yield* read(session.id)).toBeUndefined()
+      }),
+    )
+
   for (const kind of ["child", "plan", "subagent", "synthetic"] as const)
     it.live(`does not auto activate for ${kind} input`, () =>
       Effect.gen(function* () {

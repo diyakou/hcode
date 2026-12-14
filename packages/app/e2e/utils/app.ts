@@ -1,5 +1,5 @@
 import { expect, type Page, type Request } from "@playwright/test"
-import type { SessionMessageInfo } from "@opencode/client/promise"
+import type { AutomationInfo, SessionMessageInfo } from "@opencode/client/promise"
 import { base64Encode, checksum } from "@opencode/util/encode"
 
 // The mocked default server. Production builds connect to their own origin, so CI points this at the app.
@@ -8,6 +8,21 @@ export const SERVER = `http://${process.env.PLAYWRIGHT_SERVER_HOST ?? "127.0.0.1
 export const REMOTE_SERVER = "http://127.0.0.1:4097"
 
 export const T0 = 1700000000000
+
+export function automation(input: Pick<AutomationInfo, "sessionID" | "location"> & Partial<AutomationInfo>): AutomationInfo {
+  return {
+    id: "aut_daily_review",
+    name: "Daily review",
+    trigger: { type: "cron", cron: "0 9 * * *" },
+    action: { type: "prompt", prompt: "Review the latest changes" },
+    tz: "UTC",
+    status: "active",
+    nextDueAt: T0 + 86400000,
+    runCount: 0,
+    time: { created: T0, updated: T0 },
+    ...input,
+  }
+}
 
 export function sessionHref(sessionID: string, server = SERVER) {
   return `/server/${base64Encode(server)}/session/${sessionID}`

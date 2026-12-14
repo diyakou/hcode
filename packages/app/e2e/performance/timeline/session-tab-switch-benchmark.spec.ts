@@ -3,7 +3,8 @@ import { mockOpenCodeServer } from "../../utils/mock-server"
 import { expectSessionTitle } from "../../utils/waits"
 import { benchmark, benchmarkDiagnostics, expect } from "../benchmark"
 import { fixture, installStressSessionTabs, installTimelineSettings } from "../../utils/session-fixture"
-import { sessionHref } from "../../utils/app"
+import { seed, sessionHref } from "../../utils/app"
+import { reviewTabs } from "../../utils/side-panel"
 import { expected, messages } from "../../utils/markdown-sessions"
 import { workload } from "./session-tab-switch.fixture"
 import { createReviewDiffs } from "./timeline-test-helpers"
@@ -25,17 +26,23 @@ benchmark.use({ viewport, video: "off", trace: "off", serviceWorkers: "block", t
 
 scenarios.forEach((scenario) => {
   benchmark(`tab switch: ${scenario.cache}, review ${scenario.review}`, async ({ page, report }, testInfo) => {
-    const requests = await prepareSessionTabs(page)
+    const review = scenario.review !== "closed"
+    const requests = await prepareSessionTabs(page, review)
+    const chat = page.locator('[data-slot="session-chat-panel"]')
+    const width = () => chat.evaluate((element) => element.getBoundingClientRect().width)
+    if (review) await expectReview(page)
 
-    if (scenario.review === "open") await openReviewPane(page)
-
-    if (scenario.cache === "warm") {
+    const warmedWidth = await (async () => {
+      if (scenario.cache !== "warm") return undefined
       await switchSession(page, fixture.targetID, fixture.expected.targetTitle)
       await expectReadyTimeline(page, fixture.targetID)
+      if (review) await expectReview(page)
+      const warmed = await width()
       await switchSession(page, fixture.sourceID, fixture.expected.sourceTitle)
-    }
+      return warmed
+    })()
 
-    if (scenario.review === "resized") await openReviewPane(page)
+    if (scenario.review === "resized") await page.setViewportSize({ ...viewport, width: 1100 })
     await expectReadyTimeline(page, fixture.sourceID)
     await benchmarkDiagnostics(page).startTrace()
     const requestsBefore = requests.length
@@ -53,9 +60,17 @@ scenarios.forEach((scenario) => {
     expect(result.stableObservedMs).not.toBeNull()
     expect(requests).toHaveLength(requestsBefore + (scenario.cache === "cold" ? 1 : 0))
     await expectReadyTimeline(page, fixture.targetID)
+    if (review) await expectReview(page)
+    if (warmedWidth !== undefined) {
+      const difference = async () => Math.abs((await width()) - warmedWidth)
+      if (scenario.review === "resized") await expect.poll(difference).toBeGreaterThan(1)
+      else await expect.poll(difference).toBeLessThanOrEqual(1)
+    }
     report(
       {
         ...result,
+        warmedChatWidth: warmedWidth,
+        destinationChatWidth: await width(),
         messageRequestsDuringSwitch: requests.length - requestsBefore,
         rendererMemory:
           process.env.OPENCODE_PERFORMANCE_MEMORY === "1" ? await retainedRendererMemory(page) : undefined,
@@ -63,7 +78,8 @@ scenarios.forEach((scenario) => {
       {
         ...scenario,
         ...workload,
-        viewport,
+        viewport: page.viewportSize(),
+        warmupViewport: scenario.cache === "warm" ? viewport : undefined,
         browserVersion: page.context().browser()!.version(),
         serviceWorkers: "blocked",
         reviewFiles: scenario.review === "closed" ? 0 : reviewDiffs.length,
@@ -81,7 +97,7 @@ scenarios.forEach((scenario) => {
   })
 })
 
-async function prepareSessionTabs(page: Page) {
+async function prepareSessionTabs(page: Page, review: boolean) {
   const requests: string[] = []
   page.on("request", (request) => {
     if (request.method() !== "GET") return
@@ -102,6 +118,12 @@ async function prepareSessionTabs(page: Page) {
     })
   await installTimelineSettings(page)
   await installStressSessionTabs(page)
+  if (review) {
+    await seed(page, {
+      panes: { [fixture.sourceID]: { review: true }, [fixture.targetID]: { review: true } },
+      storage: reviewTabs(fixture.directory, fixture.sourceID, fixture.targetID),
+    })
+  }
   await page.goto(sessionHref(fixture.sourceID))
   await expectSessionTitle(page, fixture.expected.sourceTitle)
   await expectReadyTimeline(page, fixture.sourceID)
@@ -132,17 +154,15 @@ async function switchSession(page: Page, sessionID: string, title: string) {
   await expectSessionTitle(page, title)
 }
 
-async function openReviewPane(page: Page) {
-  await page.getByRole("button", { name: "Toggle review" }).click()
-  await expect(page.locator("#review-panel")).toBeVisible()
-  await page.waitForFunction(() => {
-    const text = document.querySelector("#review-panel")?.textContent ?? ""
-
-    return text.includes("generated-000.ts") && text.includes("+3")
-  })
-  await page.locator('[data-slot="session-chat-panel"]').evaluate(async (panel) => {
-    await Promise.all(panel.getAnimations().map((animation) => animation.finished))
-  })
+async function expectReview(page: Page) {
+  const panel = page.locator("#review-panel")
+  await expect(panel).toHaveAttribute("aria-hidden", "false")
+  await expect(panel.locator("#session-side-panel-review-tab")).toHaveAttribute("aria-selected", "true")
+  const preview = panel.locator("#session-side-panel-review-tabpanel")
+  await expect(preview.locator('[data-slot="session-review-v2-file-name"]')).toHaveText("generated-000.ts")
+  await expect(
+    preview.locator('[data-slot="session-review-v2-diff-scroll"] [data-component="file"][data-mode="diff"]'),
+  ).toBeVisible()
 }
 
 async function retainedRendererMemory(page: Page) {

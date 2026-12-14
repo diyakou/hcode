@@ -88,11 +88,12 @@ export function SessionUIProvider(
     }),
   )
 
-  // Matches the server: the highest-priority document that sets `experimental` decides.
-  const backgroundCompaction = () =>
-    config.data
-      ?.flatMap((entry) => (entry.type === "document" && entry.info.experimental ? [entry.info.experimental] : []))
-      .at(-1)?.background_compaction === true
+  const backgroundCompaction = createMemo(() => {
+    const documents = config.data?.flatMap((entry) => (entry.type === "document" ? [entry.info] : [])) ?? []
+    const explicit = documents.findLast((info) => info.compaction?.background !== undefined)
+    const legacy = documents.findLast((info) => info.experimental !== undefined)
+    return explicit?.compaction?.background ?? legacy?.experimental?.background_compaction ?? true
+  })
 
   // Turn diffs live in the routed tab's in-memory state, so they outlast timeline remounts and go when the tab closes.
   // A cached timeline keeps the source it had while routed, so a child keeps its tab's diffs after the tab returns to

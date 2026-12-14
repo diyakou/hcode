@@ -39,7 +39,7 @@ const description = (shell?: string) =>
     "Prefer dedicated tools over shell commands when possible.",
     "When output is large, the full result is saved to a file and a truncated preview is returned.",
     "Rely on automatic truncation unless filtering the output is more useful.",
-    "Commands accept an optional timeout, background commands have no timeout by default.",
+    "Foreground commands still running after their timeout move to the background without restarting.",
     "Background commands return immediately, and you will be notified when they complete.",
   ].join(" ")
 
@@ -50,7 +50,7 @@ export const Input = Schema.Struct({
       "Working directory to execute the command in. Defaults to the current working directory. When possible, avoid changing directories in the command and set the working directory here instead.",
   }),
   timeout: Schema.optionalKey(NonNegativeInt).annotate({
-    description: `Timeout in milliseconds. Set to 0 to disable the timeout. Defaults to ${DEFAULT_TIMEOUT_MS} for foreground commands. Background commands have no timeout by default.`,
+    description: `Foreground wait in milliseconds before moving the command to the background. Omit or set to 0 for the default of ${DEFAULT_TIMEOUT_MS}. For explicit background commands, a positive timeout stops the command and 0 or omission disables the timeout.`,
   }),
   background: Schema.optionalKey(Schema.Boolean).annotate({
     description:
@@ -91,8 +91,11 @@ const toolResult = (output: Output) => {
   }
 }
 
-const backgroundResult = (shellID: string, file: string) => ({
-  output: `Command moved to the background (shell ID: ${shellID}).\nOutput is streaming to: ${file}`,
+const backgroundResult = (shellID: string, file: string, timeout?: number) => ({
+  output: [
+    `Command moved to the background (shell ID: ${shellID}).\nOutput is streaming to: ${file}`,
+    ...(timeout ? [`The command did not finish within ${timeout} ms. Do not start another copy while it is running.`] : []),
+  ].join("\n\n"),
   shellID,
   truncated: false,
   status: "running" as const,
@@ -191,80 +194,94 @@ export const Plugin = {
           input: Input,
           output: Output,
           execute: (input, context) =>
-            Effect.gen(function* () {
-              const timeout = input.background === true ? (input.timeout ?? 0) : (input.timeout ?? DEFAULT_TIMEOUT_MS)
-              let finalTimeout = timeout
-              const info = yield* shell.create(
-                {
-                  command: input.command,
-                  cwd: input.workdir,
-                  timeout,
-                  shell: yield* compatibleShell,
-                  metadata: { sessionID: context.sessionID },
-                },
-                (invocation) =>
+            Effect.uninterruptibleMask((restore) =>
+              Effect.gen(function* () {
+                const timeout = input.background === true ? (input.timeout ?? 0) : input.timeout || DEFAULT_TIMEOUT_MS
+                let finalTimeout = timeout
+                // Once spawning begins, defer interruption until we can release the shell by ID.
+                const info = yield* shell.create(
+                  {
+                    command: input.command,
+                    cwd: input.workdir,
+                    timeout,
+                    shell: yield* restore(compatibleShell),
+                    metadata: { sessionID: context.sessionID },
+                  },
+                  (invocation) =>
+                    restore(
+                      Effect.gen(function* () {
+                        invocation.env.AGENT = "1"
+                        invocation.env.OPENCODE = "1"
+                        invocation.env.AI_AGENT ||= "opencode"
+                        invocation.env.OPENCODE_SESSION_ID = context.sessionID
+                        finalTimeout = yield* prepare(invocation, context)
+                        // Only explicit background commands have a process-killing deadline.
+                        if (input.background !== true) invocation.timeout = 0
+                      }),
+                    ),
+                )
+
+                const remove = shell.remove(info.id).pipe(Effect.ignore)
+                const settled = yield* Deferred.make<Output>()
+                const run = Effect.gen(function* () {
+                  const result = yield* shell.result(info)
+                  if (!result.capture) return yield* new Shell.NotFoundError({ id: info.id })
+                  const output = ShellResult.output(result)
+                  return {
+                    ...output,
+                    output: output.timeout
+                      ? `${output.output}\n\nCommand exceeded timeout of ${finalTimeout} ms. Retry with a larger timeout if the command is expected to take longer.`
+                      : output.output,
+                    status: "completed" as const,
+                  }
+                }).pipe(
+                  Effect.tap((output) => Deferred.succeed(settled, output)),
+                  Effect.map((output) => resultMessages(output).join("\n\n")),
+                  Effect.onInterrupt(() => remove),
+                )
+                const job = yield* restore(Effect.suspend(() => context.progress({ shellID: info.id }))).pipe(
+                  Effect.andThen(
+                    jobs.start({
+                      // CodeMode children share a tool-call ID, but each shell must own its job.
+                      id: info.id,
+                      type: name,
+                      title: info.command,
+                      metadata: { sessionID: context.sessionID, shellID: info.id },
+                      recovery: {
+                        kind: "shell",
+                        sessionID: context.sessionID,
+                        shellID: info.id,
+                        command: info.command,
+                      },
+                      run,
+                    }),
+                  ),
+                  Effect.onError(() => remove),
+                )
+
+                const background = (duration?: number) =>
                   Effect.gen(function* () {
-                    invocation.env.AGENT = "1"
-                    invocation.env.OPENCODE = "1"
-                    invocation.env.AI_AGENT ||= "opencode"
-                    invocation.env.OPENCODE_SESSION_ID = context.sessionID
-                    finalTimeout = yield* prepare(invocation, context)
-                  }),
-              )
-              yield* context.progress({ shellID: info.id })
+                    if (!(yield* jobs.background(job.id))) return yield* Effect.fail(new Error("Command unavailable"))
+                    yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
+                    return backgroundResult(info.id, info.file, duration)
+                  })
+                if (input.background === true) return yield* background()
 
-              const settled = yield* Deferred.make<Output>()
-              const run = Effect.gen(function* () {
-                const result = yield* shell.result(info)
-                if (!result.capture) return yield* new Shell.NotFoundError({ id: info.id })
-                const output = ShellResult.output(result)
-                return {
-                  ...output,
-                  output: output.timeout
-                    ? `${output.output}\n\nCommand exceeded timeout of ${finalTimeout} ms. Retry with a larger timeout if the command is expected to take longer.`
-                    : output.output,
-                  status: "completed" as const,
-                }
-              }).pipe(
-                Effect.tap((output) => Deferred.succeed(settled, output)),
-                Effect.map((output) => resultMessages(output).join("\n\n")),
-                Effect.onInterrupt(() => shell.remove(info.id).pipe(Effect.ignore)),
-              )
-              const job = yield* jobs.start({
-                // CodeMode children share a tool-call ID, but each shell must own its job.
-                id: info.id,
-                type: name,
-                title: info.command,
-                metadata: { sessionID: context.sessionID, shellID: info.id },
-                recovery: {
-                  kind: "shell",
-                  sessionID: context.sessionID,
-                  shellID: info.id,
-                  command: info.command,
-                },
-                run,
-              })
-
-              if (input.background === true) {
-                yield* jobs.background(job.id)
-                yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
-                return backgroundResult(info.id, info.file)
-              }
-
-              const result = yield* jobs
-                .block({ id: job.id, sessionID: context.sessionID })
-                .pipe(Effect.onInterrupt(() => jobs.cancel(job.id).pipe(Effect.ignore)))
-              if (result?.type === "backgrounded") {
-                yield* shell.timeout(info.id, 0)
-                yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
-                return backgroundResult(info.id, info.file)
-              }
-              if (result?.info.status === "error")
-                return yield* Effect.fail(new Error(result.info.error ?? "Command failed"))
-              if (result?.info.status === "cancelled") return yield* Effect.fail(new Error("Command cancelled"))
-
-              return yield* Deferred.await(settled)
-            }).pipe(
+                // Timeout interrupts only the waiter. An external interrupt cancels the job itself.
+                const duration = finalTimeout || DEFAULT_TIMEOUT_MS
+                const waiting = jobs.block({ id: job.id, sessionID: context.sessionID })
+                const result = yield* restore(waiting.pipe(Effect.timeoutOption(duration))).pipe(
+                  Effect.onInterrupt(() => jobs.cancel(job.id).pipe(Effect.ignore)),
+                )
+                if (result._tag === "None") return yield* background(duration)
+                if (!result.value) return yield* Effect.fail(new Error("Command unavailable"))
+                if (result.value.type === "backgrounded") return yield* background()
+                if (result.value.info.status === "error")
+                  return yield* Effect.fail(new Error(result.value.info.error ?? "Command failed"))
+                if (result.value.info.status === "cancelled") return yield* Effect.fail(new Error("Command cancelled"))
+                return yield* Deferred.await(settled)
+              }),
+            ).pipe(
               Effect.map(toolResult),
               Effect.mapError(
                 (error) => new ToolFailure({ message: `Unable to execute command: ${input.command}`, error }),

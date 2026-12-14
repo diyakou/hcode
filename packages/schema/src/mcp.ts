@@ -20,7 +20,7 @@ export type Protocol = typeof Protocol.Type
 export const Protocol = Schema.Literals(["legacy", "auto", "2026-07-28"]).annotate({
   identifier: "Mcp.Protocol",
   description:
-    'MCP protocol negotiation. "legacy" (default) opens with the initialize handshake and speaks protocol revisions up to 2025-11-25. "auto" probes for the 2026-07-28 revision and falls back to legacy when the server does not support it. "2026-07-28" requires that revision and fails otherwise.',
+    'MCP protocol negotiation. "legacy" opens with the initialize handshake and speaks protocol revisions up to 2025-11-25. "auto" probes for the 2026-07-28 revision and falls back to legacy when the server does not support it. "2026-07-28" requires that revision and fails otherwise. Defaults to "auto" for pooled remote servers and "legacy" otherwise.',
 })
 
 export class LocalConfig extends Schema.Class<LocalConfig>("Mcp.LocalConfig")({
@@ -55,6 +55,10 @@ export class RemoteConfig extends Schema.Class<RemoteConfig>("Mcp.RemoteConfig")
   url: Schema.String,
   headers: Schema.Record(Schema.String, Schema.String).pipe(optional),
   oauth: Schema.Union([OAuthConfig, Schema.Literal(false)]).pipe(optional),
+  pool: Schema.Boolean.pipe(optional).annotate({
+    description:
+      "Share a connection across directories with identical remote settings and account. Defaults to true. Legacy connections always stay separate.",
+  }),
   disabled: Schema.Boolean.pipe(optional),
   codemode: Schema.Boolean.pipe(optional).annotate({
     description: "Expose this server's tools through Code Mode. Defaults to true.",

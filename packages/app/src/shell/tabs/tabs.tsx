@@ -172,8 +172,9 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
         setStore(() => next)
       }
 
-      if (recent.key && !next.some((tab) => tabKey(tab) === recent.key)) setRecentKey(undefined)
       const keys = new Set(next.map(tabKey))
+
+      if (recent.key && !keys.has(recent.key)) setRecentKey(undefined)
 
       for (const key of Object.keys(info)) {
         if (!keys.has(key)) removeInfo(key)
@@ -318,6 +319,9 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
       },
       pendingSession(server: ServerConnection.Key, sessionID: string): PendingSession | undefined {
         return pending[tabKey({ type: "session", server, sessionId: sessionID })]
+      },
+      pendingSessionByKey(key: string): PendingSession | undefined {
+        return pending[key]
       },
       prepareSession(
         draftID: string,
@@ -475,17 +479,17 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
       removeSessions: (input: SessionTabsRemovedDetail) => {
         const targetServer = input.server
         updateClosed((stack) => removeClosedTabs(stack, targetServer, input.sessionIDs))
+        const sessionIDs = new Set(input.sessionIDs)
 
         const removed = store
           .filter(
-            (tab) => tab.type === "session" && tab.server === targetServer && input.sessionIDs.includes(tab.sessionId),
+            (tab) => tab.type === "session" && tab.server === targetServer && sessionIDs.has(tab.sessionId),
           )
           .map(tabKey)
 
         void startTransition(() => {
           setStore(
             produce((tabs) => {
-              const sessionIDs = new Set(input.sessionIDs)
               const route = currentRoute()
               const sessionRoute = route.type === "session" ? route : undefined
 
@@ -505,16 +509,11 @@ export const { use: useTabs, provider: TabsProvider } = createSimpleContext({
                 currentTab.server === targetServer &&
                 sessionIDs.has(currentTab.sessionId)
 
-              for (let i = tabs.length - 1; i >= 0; i--) {
-                const tab = tabs[i]
+              const remaining = tabs.filter(
+                (tab) => tab.type !== "session" || tab.server !== targetServer || !sessionIDs.has(tab.sessionId),
+              )
 
-                if (!tab || tab.type !== "session") continue
-
-                if (tab.server !== targetServer) continue
-
-                if (!sessionIDs.has(tab.sessionId)) continue
-                tabs.splice(i, 1)
-              }
+              if (remaining.length !== tabs.length) tabs.splice(0, tabs.length, ...remaining)
 
               if (!removedCurrent) return
 

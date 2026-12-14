@@ -1,6 +1,38 @@
 import { benchmark, expect } from "../benchmark"
-import { measureSessionSwitch } from "./session-tab-switch-probe"
+import { measureSessionSwitch, waitForStableTimeline } from "./session-tab-switch-probe"
 import type { SessionSwitchSample } from "./session-tab-switch-metrics"
+
+benchmark("measures the bottom anchor above the composer inset", async ({ page, report }) => {
+  await page.setContent(`
+    <button id="destination">Destination</button>
+    <div class="scroll-view__viewport" style="height:200px;overflow:auto;scroll-padding-bottom:40px">
+      <div data-timeline-row="message" data-timeline-key="row" data-message-id="destination" style="height:150px">Answer</div>
+      <div data-timeline-row="bottom-spacer" style="height:10px"></div>
+      <div data-timeline-inset style="height:40px"></div>
+    </div>
+  `)
+  await waitForStableTimeline(page, "destination")
+  const spacer = page.locator('[data-timeline-row="bottom-spacer"]')
+  await spacer.evaluate((element) => element.style.setProperty("height", "8px"))
+  const result = await measureSessionSwitch(page, {
+    destinationIDs: ["destination"],
+    sourceIDs: ["source"],
+    lastID: "destination",
+    href: "/session/destination",
+    triggerSelector: "#destination",
+    switch: async () => {
+      await page.getByRole("button", { name: "Destination", exact: true }).dispatchEvent("mousedown", { button: 0 })
+      await page.waitForFunction(() => {
+        const host = window as Window & { __sessionSwitchProbe?: { samples: SessionSwitchSample[] } }
+        return host.__sessionSwitchProbe?.samples.some((sample) => sample.last && sample.bottomErrorPx === -2)
+      })
+      await spacer.evaluate((element) => element.style.setProperty("height", "10px"))
+    },
+  })
+  expect(result.firstCorrectObservedMs).toBe(result.samples.find((sample) => sample.bottomErrorPx === 0)?.observedAtMs)
+  expect(result.stableObservedMs).not.toBeNull()
+  report(result)
+})
 
 for (const tag of ["a", "button"] as const) {
   benchmark(
